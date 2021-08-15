@@ -38,3 +38,16 @@ Description: set of implementations of DBM - shared library
  concurrency, scalability and durability.
  .
  This package contains the shared library.
+
+Package: tkrzw-utils
+Architecture: any
+Depends:
+ ${shlibs:Depends},
+ ${misc:Depends},
+Pre-Depends: ${misc:Pre-Depends},
+Description: set of implementations of DBM - utilities
+ Tkrzw is a C++ library implementing DBM (Database Manager) with
+ various algorithms. It features high degrees of performance,
+ concurrency, scalability and durability.
+ .
+ This package contains miscellaneous utilities.

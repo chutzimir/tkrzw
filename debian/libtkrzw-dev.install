@@ -1,0 +1,4 @@
+usr/lib/*/pkgconfig/*.pc
+usr/lib/*/*.so
+usr/lib/*/*.a
+usr/include/
