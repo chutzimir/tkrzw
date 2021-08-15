@@ -5,6 +5,7 @@ Maintainer: Boyuan Yang <byang@debian.org>
 Build-Depends:
  debhelper-compat (= 13),
  doxygen <!nodoc>,
+ googletest <!nocheck>,
  liblz4-dev,
  libzstd-dev,
  lzma-dev,
@@ -58,3 +59,16 @@ Description: set of implementations of DBM - utilities
  concurrency, scalability and durability.
  .
  This package contains miscellaneous utilities.
+
+Package: tkrzw-doc
+Section: doc
+Architecture: all
+Multi-Arch: foreign
+Depends:
+ ${misc:Depends},
+Description: set of implementation of DBM - docs
+ Tkrzw is a C++ library implementing DBM (Database Manager) with
+ various algorithms. It features high degrees of performance,
+ concurrency, scalability and durability.
+ .
+ This package contains documentation and examples.
