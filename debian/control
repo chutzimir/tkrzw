@@ -5,6 +5,10 @@ Maintainer: Boyuan Yang <byang@debian.org>
 Build-Depends:
  debhelper-compat (= 13),
  doxygen <!nodoc>,
+ liblz4-dev,
+ libzstd-dev,
+ lzma-dev,
+ zlib1g-dev,
 Standards-Version: 4.5.1
 Vcs-Git: https://salsa.debian.org/debian/tkrzw.git
 Vcs-Browser: https://salsa.debian.org/debian/tkrzw
@@ -29,9 +33,10 @@ Package: libtkrzw1
 Section: libs
 Architecture: any
 Depends:
- ${shlibs:Depends},
  ${misc:Depends},
-Pre-Depends: ${misc:Pre-Depends},
+ ${shlibs:Depends},
+Pre-Depends:
+ ${misc:Pre-Depends},
 Multi-Arch: same
 Description: set of implementations of DBM - shared library
  Tkrzw is a C++ library implementing DBM (Database Manager) with
@@ -43,9 +48,10 @@ Description: set of implementations of DBM - shared library
 Package: tkrzw-utils
 Architecture: any
 Depends:
- ${shlibs:Depends},
  ${misc:Depends},
-Pre-Depends: ${misc:Pre-Depends},
+ ${shlibs:Depends},
+Pre-Depends:
+ ${misc:Pre-Depends},
 Description: set of implementations of DBM - utilities
  Tkrzw is a C++ library implementing DBM (Database Manager) with
  various algorithms. It features high degrees of performance,
