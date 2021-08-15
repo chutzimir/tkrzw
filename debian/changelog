@@ -1,5 +1,5 @@
-tkrzw (0.0.0-1) unstable; urgency=medium
+tkrzw (1.0.0+dfsg1-1) unstable; urgency=medium
 
   * Initial release.
 
- -- Boyuan Yang <byang@debian.org>  Sun, 15 Aug 2021 10:18:12 -0400
+ -- Boyuan Yang <byang@debian.org>  Sun, 15 Aug 2021 10:24:05 -0400
