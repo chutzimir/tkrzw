@@ -128,6 +128,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <fstream>
 #include <functional>
 #include <future>
@@ -142,6 +143,7 @@
 #include <regex>
 #include <set>
 #include <shared_mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -162,6 +164,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 
 #if defined(_SYS_POSIX_)
 
@@ -178,6 +181,7 @@ extern "C" {
 #include <sys/resource.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <time.h>
 }  // extern "C"
 
 #endif

@@ -66,8 +66,10 @@ enum {
   TKRZW_STATUS_DUPLICATION_ERROR = 10,
   /** Error that internal data are broken. */
   TKRZW_STATUS_BROKEN_DATA_ERROR = 11,
+  /** Error caused by networking failure. */
+  TKRZW_STATUS_NETWORK_ERROR = 12,
   /** Generic error caused by the application logic. */
-  TKRZW_STATUS_APPLICATION_ERROR = 12,
+  TKRZW_STATUS_APPLICATION_ERROR = 13,
 };
 
 /**
@@ -119,6 +121,9 @@ typedef struct {
   /** A dummy member which is never used. */
   void* _dummy_;
 } TkrzwFile;
+
+/** The special string_view value to represent any data. */
+extern const char* const TKRZW_ANY_DATA;
 
 /**
  * Type of the record processor function.
@@ -199,13 +204,13 @@ TkrzwStatus tkrzw_get_last_status();
 
 /**
  * Gets the status code of the last system operation.
- * @return the status code of the last system operation.
+ * @return The status code of the last system operation.
  */
 int32_t tkrzw_get_last_status_code();
 
 /**
  * Gets the status message of the last system operation.
- * @return the status message of the last system operation.
+ * @return The status message of the last system operation.
  * @details The region of the message string is available until the this function or
  * tkrzw_get_last_status function is called next time.
  */
@@ -377,6 +382,18 @@ void tkrzw_future_get(TkrzwFuture* future);
 char* tkrzw_future_get_str(TkrzwFuture* future, int32_t* size);
 
 /**
+ * Gets the status and the extra string pair of the operation of the future object.
+ * @param future the future object.
+ * @return The pointer to the extra string pair, which should be released by the free function.
+ * An empty string pair is returned on failure.
+ * @details The status is set as the last system operation status so the data can be accessed by
+ * the tkrzw_get_last_status and so on.  This can be called with the future which is associated
+ * to the status with an extra string pair.  This can be called only once for each future.
+ * object.
+ */
+TkrzwKeyValuePair* tkrzw_future_get_str_pair(TkrzwFuture* future);
+
+/**
  * Gets the status and the extra string array of the operation of the future object.
  * @param future the future object.
  * @param num_elems The pointer to the variable to store the number of elements of the extra
@@ -420,8 +437,8 @@ int64_t tkrzw_future_get_int(TkrzwFuture* future);
  * @param path A path of the file.
  * @param writable If true, the file is writable.  If false, it is read-only.
  * @param params Optional parameters in \"key=value,key=value\" format.  The options for the file
- * opening operation are set by "truncate", "no_create", "no_wait", and "no_lock".  The option for
- * the number of shards is set by "num_shards".  Other options are the same as
+ * opening operation are set by "truncate", "no_create", "no_wait", "no_lock", and "sync_hard".
+ * The option for the number of shards is set by "num_shards".  Other options are the same as
  * PolyDBM::OpenAdvanced.
  * @return The new database object, which should be released by the tkrzw_dbm_close function.
  * NULL is returned on failure.
@@ -605,10 +622,10 @@ bool tkrzw_dbm_append_multi(
  * @param key_ptr The key pointer.
  * @param key_size The key size.  If it is negative, strlen(key_ptr) is used.
  * @param expected_ptr The expected value pointer.  If it is NULL, no existing record is
- * expected.
+ * expected.  If it is TKRZW_ANY_DATA, an existing record with any value is expacted.
  * @param expected_size The expected value size.  If it is negative, strlen(expected_ptr) is used.
  * @param desired_ptr The desired value pointer.  If it is NULL, the record is to be removed.
- * expected.
+ * expected.  If it is TKRZW_ANY_DATA, no update is done.
  * @param desired_size The desired value size.  If it is negative, strlen(desired_ptr) is used.
  * @return True on success or false on failure.
  * @details If the condition doesn't meet, INFEASIBLE_ERROR status code is set.
@@ -617,6 +634,29 @@ bool tkrzw_dbm_compare_exchange(
     TkrzwDBM* dbm, const char* key_ptr, int32_t key_size,
     const char* expected_ptr, int32_t expected_size,
     const char* desired_ptr, int32_t desired_size);
+
+/**
+ * Does compare-and-exchange and/or gets the old value of the record.
+ * @param dbm The database object.
+ * @param key_ptr The key pointer.
+ * @param key_size The key size.  If it is negative, strlen(key_ptr) is used.
+ * @param expected_ptr The expected value pointer.  If it is NULL, no existing record is
+ * expected.  If it is TKRZW_ANY_DATA, an existing record with any value is expacted.
+ * @param expected_size The expected value size.  If it is negative, strlen(expected_ptr) is used.
+ * @param desired_ptr The desired value pointer.  If it is NULL, the record is to be removed.
+ * expected.  If it is TKRZW_ANY_DATA, no update is done.
+ * @param desired_size The desired value size.  If it is negative, strlen(desired_ptr) is used.
+ * @param actual_size The pointer to the variable to store the value size.  If it is NULL, it
+ * is not used.
+ * @return The pointer to the old value data, which should be released by the free function.  NULL
+ * is returned if there's no existing record.  The value data is trailed by a null code so that
+ * the region can be treated as a C-style string.
+ * @details If the condition doesn't meet, INFEASIBLE_ERROR status code is set.
+ */
+char* tkrzw_dbm_compare_exchange_and_get(
+    TkrzwDBM* dbm, const char* key_ptr, int32_t key_size,
+    const char* expected_ptr, int32_t expected_size,
+    const char* desired_ptr, int32_t desired_size, int32_t* actual_size);
 
 /**
  * Increments the numeric value of a record.
@@ -652,7 +692,8 @@ bool tkrzw_dbm_process_multi(
  * Compares the values of records and exchanges if the condition meets.
  * @param dbm The database object.
  * @param expected An array of the record keys and their expected values.  If the value is NULL,
- * no existing record is expected.
+ * no existing record is expected.  If the value is TKRZW_ANY_DATA, an existing record with any
+ * value is expacted.
  * @param num_expected The number of the expected array.
  * @param desired An array of the record keys and their desired values.  If the value is NULL,
  * the record is to be removed.
@@ -663,6 +704,71 @@ bool tkrzw_dbm_process_multi(
 bool tkrzw_dbm_compare_exchange_multi(
     TkrzwDBM* dbm, const TkrzwKeyValuePair* expected, int32_t num_expected,
     const TkrzwKeyValuePair* desired, int32_t num_desired);
+
+/**
+ * Changes the key of a record.
+ * @param dbm The database object.
+ * @param old_key_ptr The old key pointer.
+ * @param old_key_size The old key size.  If it is negative, strlen(old_key_ptr) is used.
+ * @param new_key_ptr The new key pointer.
+ * @param new_key_size The new key size.  If it is negative, strlen(new_key_ptr) is used.
+ * @param overwrite Whether to overwrite the existing record of the new key.
+ * @param copying Whether to retain the record of the old key.
+ * @return True on success or false on failure.
+ * @details If there's no matching record to the old key, NOT_FOUND_ERROR is set.  If the
+ * overwrite flag is false and there is an existing record of the new key, DUPLICATION ERROR is
+ * set.  This method is done atomically by ProcessMulti.  The other threads observe that the
+ * record has either the old key or the new key.  No intermediate states are observed.
+ */
+bool tkrzw_dbm_rekey(
+    TkrzwDBM* dbm, const char* old_key_ptr, int32_t old_key_size,
+    const char* new_key_ptr, int32_t new_key_size, bool overwrite, bool copying);
+
+/**
+ * Processes the first record with a processor.
+ * @param dbm The database object.
+ * @param proc The callback function to process the record.
+ * @param proc_arg An arbitrary data which is given to the callback function.
+ * @param writable True if the processor can edit the record.
+ * @details If the first record exists, the callback function is called.  Otherwise, this
+ * method fails and the callback is not called.  If the callback function returns
+ * TKRZW_REC_PROC_NOOP, TKRZW_REC_PROC_REMOVE, or a string pointer to a new value, whose
+ * ownership is not taken.
+ */
+bool tkrzw_dbm_process_first(
+    TkrzwDBM* dbm, tkrzw_record_processor proc, void* proc_arg, bool writable);
+
+/**
+ * Gets the first record and removes it.
+ * @param dbm The database object.
+ * @param key_ptr The pointer to a variable which points to the region containing the record key.
+ * If this function returns true, the region should be released by the free function.  If it is
+ * NULL, it is not used.
+ * @param key_size The pointer to a variable which stores the size of the region containing the
+ * record key.  If it is NULL, it is not used.
+ * @param value_ptr The pointer to a variable which points to the region containing the record
+ * value.  If this function returns true, the region should be released by the free function.
+ * If it is NULL, it is not used.
+ * @param value_size The pointer to a variable which stores the size of the region containing
+ * the record value.  If it is NULL, it is not used.
+ * @return True on success or false on failure.
+ */
+bool tkrzw_dbm_pop_first(TkrzwDBM* dbm, char** key_ptr, int32_t* key_size,
+                         char** value_ptr, int32_t* value_size);
+
+/**
+ * Adds a record with a key of the current timestamp.
+ * @param dbm The database object.
+ * @param value_ptr The value pointer.
+ * @param value_size The value size.  If it is negative, strlen(value_ptr) is used.
+ * @param wtime The current wall time used to generate the key.  If it is negative, the system
+ * clock is used.
+ * @return True on success or false on failure.
+ * @details The key is generated as an 8-bite big-endian binary string of the timestamp.  If
+ * there is an existing record matching the generated key, the key is regenerated and the
+ * attempt is repeated until it succeeds.
+ */
+bool tkrzw_dbm_push_last(TkrzwDBM* dbm, const char* value_ptr, int32_t value_size, double wtime);
 
 /**
  * Processes each and every record in the database with a processor.
@@ -698,6 +804,13 @@ int64_t tkrzw_dbm_get_file_size(TkrzwDBM* dbm);
  * is returned on failure.
  */
 char* tkrzw_dbm_get_file_path(TkrzwDBM* dbm);
+
+/**
+ * Gets the timestamp in seconds of the last modified time.
+ * @param dbm The database object.
+ * @return The timestamp of the last modified time, or NaN on failure.
+ */
+double tkrzw_dbm_get_timestamp(TkrzwDBM* dbm);
 
 /**
  * Removes all records.
@@ -740,11 +853,12 @@ bool tkrzw_dbm_synchronize(
  * Copies the content of the database files to other files.
  * @param dbm The database object.
  * @param dest_path The path prefix to the destination files.
+ * @param sync_hard True to do physical synchronization with the hardware.
  * @return True on success or false on failure.
  * @details Copying is done while the content is synchronized and stable.  So, this method is
  * suitable for making a backup file while running a database service.
  */
-bool tkrzw_dbm_copy_file_data(TkrzwDBM* dbm, const char* dest_path);
+bool tkrzw_dbm_copy_file_data(TkrzwDBM* dbm, const char* dest_path, bool sync_hard);
 
 /**
  * Exports all records to another database.
@@ -924,9 +1038,11 @@ bool tkrzw_dbm_iter_previous(TkrzwDBMIter* iter);
  * @param proc_arg An arbitrary data which is given to the callback function.
  * @param writable True if the processor can edit the record.
  * @return True on success or false on failure.
- * @details If the current record exists, the ProcessFull of the processor is called.
- * Otherwise, this method fails and the callback is not called.  If the current record is
- * removed, the iterator is moved to the next record.
+ * @details If the current record exists, the callback function is called.  Otherwise, this
+ * method fails and the callback is not called.  If the callback function returns
+ * TKRZW_REC_PROC_NOOP, TKRZW_REC_PROC_REMOVE, or a string pointer to a new value, whose
+ * ownership is not taken.  If the current record is removed, the iterator is moved to the next
+ * record.
  */
 bool tkrzw_dbm_iter_process(
     TkrzwDBMIter* iter, tkrzw_record_processor proc, void* proc_arg, bool writable);
@@ -984,6 +1100,24 @@ bool tkrzw_dbm_iter_set(TkrzwDBMIter* iter, const char* value_ptr, int32_t value
  * @details If possible, the iterator moves to the next record.
  */
 bool tkrzw_dbm_iter_remove(TkrzwDBMIter* iter);
+
+/**
+ * Gets the current record and moves the iterator to the next record.
+ * @param iter The iterator object.
+ * @param key_ptr The pointer to a variable which points to the region containing the record key.
+ * If this function returns true, the region should be released by the free function.  If it is
+ * NULL, it is not used.
+ * @param key_size The pointer to a variable which stores the size of the region containing the
+ * record key.  If it is NULL, it is not used.
+ * @param value_ptr The pointer to a variable which points to the region containing the record
+ * value.  If this function returns true, the region should be released by the free function.
+ * If it is NULL, it is not used.
+ * @param value_size The pointer to a variable which stores the size of the region containing
+ * the record value.  If it is NULL, it is not used.
+ */
+bool tkrzw_dbm_iter_step(
+    TkrzwDBMIter* iter, char** key_ptr, int32_t* key_size,
+    char** value_ptr, int32_t* value_size);
 
 /**
  * Restores a broken database as a new healthy database.
@@ -1142,10 +1276,10 @@ TkrzwFuture* tkrzw_async_dbm_append_multi(
  * @param key_ptr The key pointer.
  * @param key_size The key size.  If it is negative, strlen(key_ptr) is used.
  * @param expected_ptr The expected value pointer.  If it is NULL, no existing record is
- * expected.
+ * expected.  If it is TKRZW_ANY_DATA, an existing record with any value is expacted.
  * @param expected_size The expected value size.  If it is negative, strlen(expected_ptr) is used.
  * @param desired_ptr The desired value pointer.  If it is NULL, the record is to be removed.
- * expected.
+ * expected.  If it is TKRZW_ANY_DATA, no update is done.
  * @param desired_size The desired value size.  If it is negative, strlen(desired_ptr) is used.
  * @return The future object to monitor the result.  The future object should be released by the
  * tkrzw_future_free function.  The result should be gotten by the tkrzw_future_get function.
@@ -1177,7 +1311,8 @@ TkrzwFuture* tkrzw_async_dbm_increment(
  * Compares the values of records and exchanges if the condition meets asynchronously.
  * @param async the asynchronous database adapter.
  * @param expected An array of the record keys and their expected values.  If the value is NULL,
- * no existing record is expected.
+ * no existing record is expected.  If the value is TKRZW_ANY_DATA, an existing record with any
+ * value is expacted.
  * @param num_expected The number of the expected array.
  * @param desired An array of the record keys and their desired values.  If the value is NULL,
  * the record is to be removed.
@@ -1189,6 +1324,51 @@ TkrzwFuture* tkrzw_async_dbm_increment(
 TkrzwFuture* tkrzw_async_dbm_compare_exchange_multi(
     TkrzwAsyncDBM* async, const TkrzwKeyValuePair* expected, int32_t num_expected,
     const TkrzwKeyValuePair* desired, int32_t num_desired);
+
+/**
+ * Changes the key of a record asynchronously.
+ * @param async the asynchronous database adapter.
+ * @param old_key_ptr The old key pointer.
+ * @param old_key_size The old key size.  If it is negative, strlen(old_key_ptr) is used.
+ * @param new_key_ptr The new key pointer.
+ * @param new_key_size The new key size.  If it is negative, strlen(new_key_ptr) is used.
+ * @param overwrite Whether to overwrite the existing record of the new key.
+ * @param copying Whether to retain the record of the old key.
+ * @return The future object to monitor the result.  The future object should be released by the
+ * tkrzw_future_free function.  The result should be gotten by the tkrzw_future_get function.
+ * @details If there's no matching record to the old key, NOT_FOUND_ERROR is set.  If the
+ * overwrite flag is false and there is an existing record of the new key, DUPLICATION ERROR is
+ * set.  This method is done atomically by ProcessMulti.  The other threads observe that the
+ * record has either the old key or the new key.  No intermediate states are observed.
+ */
+TkrzwFuture* tkrzw_async_dbm_rekey(
+    TkrzwAsyncDBM* async, const char* old_key_ptr, int32_t old_key_size,
+    const char* new_key_ptr, int32_t new_key_size, bool overwrite, bool copying);
+
+/**
+ * Gets the first record and removes it asynchronously.
+ * @param async the asynchronous database adapter.
+ * @return The future object to monitor the result.  The future object should be released by the
+ * tkrzw_future_free function.  The result should be gotten by the tkrzw_future_get_str_pair
+ * function.
+ */
+TkrzwFuture* tkrzw_async_dbm_pop_first(TkrzwAsyncDBM* async);
+
+/**
+ * Adds a record with a key of the current timestamp.
+ * @param async the asynchronous database adapter.
+ * @param value_ptr The value pointer.
+ * @param value_size The value size.  If it is negative, strlen(value_ptr) is used.
+ * @param wtime The current wall time used to generate the key.  If it is negative, the system
+ * clock is used.
+ * @return The future object to monitor the result.  The future object should be released by the
+ * tkrzw_future_free function.  The result should be gotten by the tkrzw_future_get function.
+ * @details The key is generated as an 8-bite big-endian binary string of the timestamp.  If
+ * there is an existing record matching the generated key, the key is regenerated and the
+ * attempt is repeated until it succeeds.
+ */
+TkrzwFuture* tkrzw_async_dbm_push_last(
+    TkrzwAsyncDBM* async, const char* value_ptr, int32_t value_size, double wtime);
 
 /**
  * Removes all records asynchronously.
@@ -1225,12 +1405,14 @@ TkrzwFuture* tkrzw_async_dbm_synchronize(
  * Copies the content of the database files to other files.
  * @param async the asynchronous database adapter.
  * @param dest_path The path prefix to the destination files.
+ * @param sync_hard True to do physical synchronization with the hardware.
  * @return The future object to monitor the result.  The future object should be released by the
  * tkrzw_future_free function.  The result should be gotten by the tkrzw_future_get function.
  * @details Copying is done while the content is synchronized and stable.  So, this method is
  * suitable for making a backup file while running a database service.
  */
-TkrzwFuture* tkrzw_async_dbm_copy_file_data(TkrzwAsyncDBM* async, const char* dest_path);
+TkrzwFuture* tkrzw_async_dbm_copy_file_data(
+    TkrzwAsyncDBM* async, const char* dest_path, bool sync_hard);
 
 /**
  * Exports all records to another database.
@@ -1296,6 +1478,7 @@ TkrzwFuture* tkrzw_async_dbm_search(
  *   - no_create (bool): True to omit file creation.
  *   - no_wait (bool): True to fail if the file is locked by another process.
  *   - no_lock (bool): True to omit file locking.
+ *   - sync_hard (bool): True to do physical synchronization when closing.
  * @details The optional parameter "file" specifies the internal file implementation class.
  * The default file class is "MemoryMapAtomicFile".  The other supported classes are
  * "StdFile", "MemoryMapAtomicFile", "PositionalParallelFile", and "PositionalAtomicFile".

@@ -30,6 +30,8 @@ namespace tkrzw {
 constexpr int32_t NUM_CACHE_SLOTS = 32;
 constexpr double MAX_LOAD_FACTOR = 1.2;
 
+class CacheDBMImpl;
+
 struct CacheRecord final {
   char* child;
   char* prev;
@@ -52,13 +54,14 @@ struct CacheRecord final {
 class CacheSlot final {
  public:
   CacheSlot();
-  void Init(int64_t cap_rec_num, int64_t cap_mem_size);
+  void Init(CacheDBMImpl* dbm, int64_t cap_rec_num, int64_t cap_mem_size);
   void CleanUp();
   void Lock();
   void Unlock();
   void Process(std::string_view key, uint64_t hash, DBM::RecordProcessor* proc, bool writable);
   void ProcessImpl(
       std::string_view key, uint64_t hash, DBM::RecordProcessor* proc, bool writable);
+  bool ProcessFirst(DBM::RecordProcessor* proc, bool writable);
   void ProcessEach(DBM::RecordProcessor* proc, bool writable);
   int64_t Count();
   int64_t GetEffectiveDataSize();
@@ -70,6 +73,7 @@ class CacheSlot final {
   std::vector<std::string> GetKeys();
 
  private:
+  CacheDBMImpl* dbm_;
   char** buckets_;
   char* first_;
   char* last_;
@@ -82,6 +86,7 @@ class CacheSlot final {
 };
 
 class CacheDBMImpl final {
+  friend class CacheSlot;
   friend class CacheDBMIteratorImpl;
   typedef std::list<CacheDBMIteratorImpl*> IteratorList;
  public:
@@ -93,10 +98,12 @@ class CacheDBMImpl final {
   Status ProcessMulti(
       const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
       bool writable);
+  Status ProcessFirst(DBM::RecordProcessor* proc, bool writable);
   Status ProcessEach(DBM::RecordProcessor* proc, bool writable);
   Status Count(int64_t* count);
   Status GetFileSize(int64_t* size);
   Status GetFilePath(std::string* path);
+  Status GetTimestamp(double* timestamp);
   Status Clear();
   Status Rebuild(int64_t cap_rec_num, int64_t cap_mem_size);
   Status Synchronize(bool hard, DBM::FileProcessor* proc);
@@ -104,6 +111,9 @@ class CacheDBMImpl final {
   bool IsOpen();
   bool IsWritable();
   std::unique_ptr<DBM> MakeDBM();
+  DBM::UpdateLogger* GetUpdateLogger();
+  void SetUpdateLogger(DBM::UpdateLogger* update_logger);
+  File* GetInternalFile() const;
   int64_t GetEffectiveDataSize();
   int64_t GetMemoryUsage();
 
@@ -119,10 +129,13 @@ class CacheDBMImpl final {
   std::unique_ptr<File> file_;
   bool open_;
   bool writable_;
+  int32_t open_options_;
   std::string path_;
+  double timestamp_;
   int64_t cap_rec_num_;
   int64_t cap_mem_size_;
   CacheSlot slots_[NUM_CACHE_SLOTS];
+  DBM::UpdateLogger* update_logger_;
   SpinSharedMutex mutex_;
 };
 
@@ -239,11 +252,12 @@ void CacheRecord::SetNext(char* ptr, const char* next) {
 }
 
 CacheSlot::CacheSlot() :
-    buckets_(nullptr), first_(nullptr), last_(nullptr),
+    dbm_(nullptr), buckets_(nullptr), first_(nullptr), last_(nullptr),
     cap_rec_num_(0), cap_mem_size_(0), num_buckets_(0), num_records_(0),
     eff_data_size_(0), mutex_() {}
 
-void CacheSlot::Init(int64_t cap_rec_num, int64_t cap_mem_size) {
+void CacheSlot::Init(CacheDBMImpl* dbm, int64_t cap_rec_num, int64_t cap_mem_size) {
+  dbm_ = dbm;
   cap_rec_num_ = cap_rec_num;
   cap_mem_size_ = cap_mem_size;
   num_buckets_ = GetHashBucketSize(std::min<int64_t>(cap_rec_num_ * MAX_LOAD_FACTOR, INT32MAX));
@@ -317,6 +331,13 @@ void CacheSlot::ProcessImpl(
       }
       std::string_view new_value = proc->ProcessFull(key, rec_value);
       if (new_value.data() != DBM::RecordProcessor::NOOP.data() && writable) {
+        if (dbm_->update_logger_ != nullptr) {
+          if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+            dbm_->update_logger_->WriteRemove(key);
+          } else {
+            dbm_->update_logger_->WriteSet(key, new_value);
+          }
+        }
         if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
           xfree(ptr);
           if (parent == nullptr) {
@@ -363,6 +384,9 @@ void CacheSlot::ProcessImpl(
   const std::string_view new_value = proc->ProcessEmpty(key);
   if (new_value.data() != DBM::RecordProcessor::NOOP.data() &&
       new_value.data() != DBM::RecordProcessor::REMOVE.data() && writable) {
+    if (dbm_->update_logger_ != nullptr) {
+      dbm_->update_logger_->WriteSet(key, new_value);
+    }
     rec.child = top;
     rec.prev = last_;
     rec.next = nullptr;
@@ -385,6 +409,40 @@ void CacheSlot::ProcessImpl(
       RemoveLRU();
     }
   }
+}
+
+bool CacheSlot::ProcessFirst(DBM::RecordProcessor* proc, bool writable) {
+  if (writable) {
+    bool hit = false;
+    std::string key;
+    {
+      std::lock_guard<SpinMutex> lock(mutex_);
+      char* ptr = first_;
+      if (ptr != nullptr) {
+        CacheRecord rec;
+        rec.Deserialize(ptr);
+        key = std::string(rec.key_ptr, rec.key_size);
+        hit = true;
+      }
+    }
+    if (hit) {
+      const uint64_t hash = PrimaryHash(key, UINT64MAX) >> 8;
+      Process(key, hash, proc, true);
+      return true;
+    }
+  } else {
+    std::lock_guard<SpinMutex> lock(mutex_);
+    char* ptr = first_;
+    if (ptr != nullptr) {
+      CacheRecord rec;
+      rec.Deserialize(ptr);
+      const std::string_view key(rec.key_ptr, rec.key_size);
+      const std::string_view value(rec.value_ptr, rec.value_size);
+      proc->ProcessFull(key, value);
+      return true;
+    }
+  }
+  return false;
 }
 
 void CacheSlot::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
@@ -547,10 +605,11 @@ std::vector<std::string> CacheSlot::GetKeys() {
 }
 
 CacheDBMImpl::CacheDBMImpl(std::unique_ptr<File> file, int64_t cap_rec_num, int64_t cap_mem_size)
-    : file_(std::move(file)), open_(false), writable_(false), path_(),
+    : file_(std::move(file)), open_(false), writable_(false), open_options_(0),
+      path_(), timestamp_(0),
       cap_rec_num_(cap_rec_num > 0 ? cap_rec_num : CacheDBM::DEFAULT_CAP_REC_NUM),
       cap_mem_size_(cap_mem_size > 0 ? cap_mem_size : INT64MAX),
-      slots_(), mutex_() {
+      slots_(), update_logger_(nullptr), mutex_() {
   InitAllSlots();
 }
 
@@ -574,6 +633,9 @@ Status CacheDBMImpl::Open(const std::string& path, bool writable, int32_t option
   if (status != Status::SUCCESS) {
     return status;
   }
+  if (file_->GetSizeSimple() < 1) {
+    timestamp_ = GetWallTime();
+  }
   status = ImportRecords();
   if (status != Status::SUCCESS) {
     file_->Close();
@@ -581,6 +643,7 @@ Status CacheDBMImpl::Open(const std::string& path, bool writable, int32_t option
   }
   open_ = true;
   writable_ = writable;
+  open_options_ = options;
   path_ = norm_path;
   return Status(Status::SUCCESS);
 }
@@ -600,7 +663,9 @@ Status CacheDBMImpl::Close() {
   InitAllSlots();
   open_ = false;
   writable_ = false;
+  open_options_ = 0;
   path_.clear();
+  timestamp_ = 0;
   return status;
 }
 
@@ -637,6 +702,16 @@ Status CacheDBMImpl::ProcessMulti(
     (*slot)->Unlock();
   }
   return Status(Status::SUCCESS);
+}
+
+Status CacheDBMImpl::ProcessFirst(DBM::RecordProcessor* proc, bool writable) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  for (auto& slot : slots_) {
+    if (slot.ProcessFirst(proc, writable)) {
+      return Status(Status::SUCCESS);
+    }
+  }
+  return Status(Status::NOT_FOUND_ERROR);
 }
 
 Status CacheDBMImpl::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
@@ -676,8 +751,25 @@ Status CacheDBMImpl::GetFilePath(std::string* path) {
   return Status(Status::SUCCESS);
 }
 
+Status CacheDBMImpl::GetTimestamp(double* timestamp) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  *timestamp = timestamp_;
+  return Status(Status::SUCCESS);
+}
+
+Status CacheDBM::GetTimestamp(double* timestamp) {
+  assert(timestamp != nullptr);
+  return impl_->GetTimestamp(timestamp);
+}
+
 Status CacheDBMImpl::Clear() {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
+  if (update_logger_ != nullptr) {
+    update_logger_->WriteClear();
+  }
   CleanUpAllSlots();
   CancelIterators();
   InitAllSlots();
@@ -704,6 +796,9 @@ Status CacheDBMImpl::Rebuild(int64_t cap_rec_num, int64_t cap_mem_size) {
 Status CacheDBMImpl::Synchronize(bool hard, DBM::FileProcessor* proc) {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
   Status status(Status::SUCCESS);
+  if (writable_ && update_logger_ != nullptr) {
+    status |= update_logger_->Synchronize(hard);
+  }
   if (open_ && writable_) {
     status |= ExportRecords();
     status |= file_->Synchronize(hard);
@@ -723,6 +818,7 @@ std::vector<std::pair<std::string, std::string>> CacheDBMImpl::Inspect() {
   Add("class", "CacheDBM");
   if (open_) {
     Add("path", path_);
+    Add("timestamp", SPrintF("%.6f", timestamp_));
   }
   int64_t num_records = 0;
   int64_t eff_data_size = 0;
@@ -755,6 +851,20 @@ std::unique_ptr<DBM> CacheDBMImpl::MakeDBM() {
   return std::make_unique<CacheDBM>(file_->MakeFile(), cap_rec_num_, cap_mem_size_);
 }
 
+DBM::UpdateLogger* CacheDBMImpl::GetUpdateLogger() {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  return update_logger_;
+}
+
+void CacheDBMImpl::SetUpdateLogger(DBM::UpdateLogger* update_logger) {
+  std::lock_guard<SpinSharedMutex> lock(mutex_);
+  update_logger_ = update_logger;
+}
+
+File* CacheDBMImpl::GetInternalFile() const {
+  return file_.get();
+}
+
 int64_t CacheDBMImpl::GetEffectiveDataSize() {
   std::shared_lock<SpinSharedMutex> lock(mutex_);
   int64_t eff_data_size = 0;
@@ -783,7 +893,7 @@ void CacheDBMImpl::InitAllSlots() {
   const int64_t slot_cap_rec_num = cap_rec_num_ / NUM_CACHE_SLOTS + 1;
   const int64_t slot_cap_mem_size = cap_mem_size_ / NUM_CACHE_SLOTS + 1;
   for (auto& slot : slots_) {
-    slot.Init(slot_cap_rec_num, slot_cap_mem_size);
+    slot.Init(this, slot_cap_rec_num, slot_cap_mem_size);
   }
 }
 
@@ -803,21 +913,37 @@ Status CacheDBMImpl::ImportRecords() {
   std::string key_store;
   while (true) {
     std::string_view key;
-    Status status = reader.Read(&key);
+    FlatRecord::RecordType rec_type;
+    Status status = reader.Read(&key, &rec_type);
     if (status != Status::SUCCESS) {
       if (status != Status::NOT_FOUND_ERROR) {
         return status;
       }
       break;
     }
+    if (rec_type != FlatRecord::RECORD_NORMAL) {
+      if (rec_type == FlatRecord::RECORD_METADATA) {
+        const auto& meta = DeserializeStrMap(key);
+        if (StrContains(SearchMap(meta, "class", ""), "DBM")) {
+          const auto& tsexpr = SearchMap(meta, "timestamp", "");
+          if (!tsexpr.empty()) {
+            timestamp_ = StrToDouble(tsexpr);
+          }
+        }
+      }
+      continue;
+    }
     key_store = key;
     std::string_view value;
-    status = reader.Read(&value);
+    status = reader.Read(&value, &rec_type);
     if (status != Status::SUCCESS) {
       if (status != Status::NOT_FOUND_ERROR) {
         return status;
       }
       return Status(Status::BROKEN_DATA_ERROR, "odd number of records");
+    }
+    if (rec_type != FlatRecord::RECORD_NORMAL) {
+      return Status(Status::BROKEN_DATA_ERROR, "invalid metadata position");
     }
     uint64_t hash = PrimaryHash(key_store, UINT64MAX);
     const int32_t slot_index = (hash & 0xff) % NUM_CACHE_SLOTS;
@@ -829,18 +955,46 @@ Status CacheDBMImpl::ImportRecords() {
 }
 
 Status CacheDBMImpl::ExportRecords() {
-  Status status = file_->Truncate(0);
+  Status status = file_->Close();
   if (status != Status::SUCCESS) {
     return status;
   }
+  const std::string export_path = path_ + ".tmp.export";
+  const int32_t export_options = File::OPEN_TRUNCATE | (open_options_ & File::OPEN_SYNC_HARD);
+  status = file_->Open(export_path, true, export_options);
+  if (status != Status::SUCCESS) {
+    file_->Open(path_, true, open_options_ & ~File::OPEN_TRUNCATE);
+    return status;
+  }
+  int64_t num_records = 0;
+  int64_t eff_data_size = 0;
+  int64_t mem_usage = 0;
+  for (auto& slot : slots_) {
+    num_records += slot.Count();
+    eff_data_size += slot.GetEffectiveDataSize();
+    mem_usage += slot.GetMemoryUsage();
+  }
   FlatRecord flat_rec(file_.get());
+  std::map<std::string, std::string> meta;
+  meta["class"] = "CacheDBM";
+  meta["timestamp"] = SPrintF("%.6f", GetWallTime());
+  meta["num_records"] = ToString(num_records);
+  meta["eff_data_size"] = ToString(eff_data_size);
+  meta["mem_usage"] = ToString(mem_usage);
+  meta["cap_rec_num"] = ToString(cap_rec_num_);
+  meta["cap_mem_size"] = ToString(cap_mem_size_);
+  status |= flat_rec.Write(SerializeStrMap(meta), FlatRecord::RECORD_METADATA);
   for (auto& slot : slots_) {
     status = slot.ExportRecords(&flat_rec);
     if (status != Status::SUCCESS) {
       return status;
     }
   }
-  return Status(Status::SUCCESS);
+  status |= file_->Close();
+  status |= RenameFile(export_path, path_);
+  RemoveFile(export_path);
+  status |= file_->Open(path_, true, open_options_ & ~File::OPEN_TRUNCATE);
+  return status;
 }
 
 Status CacheDBMImpl::ReadNextBucketRecords(CacheDBMIteratorImpl* iter) {
@@ -990,9 +1144,14 @@ Status CacheDBM::Process(std::string_view key, RecordProcessor* proc, bool writa
 }
 
 Status CacheDBM::ProcessMulti(
-      const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
-      bool writable) {
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
+    bool writable) {
   return impl_->ProcessMulti(key_proc_pairs, writable);
+}
+
+Status CacheDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  assert(proc != nullptr);
+  return impl_->ProcessFirst(proc, writable);
 }
 
 Status CacheDBM::ProcessEach(RecordProcessor* proc, bool writable) {
@@ -1046,6 +1205,18 @@ std::unique_ptr<DBM::Iterator> CacheDBM::MakeIterator() {
 
 std::unique_ptr<DBM> CacheDBM::MakeDBM() const {
   return impl_->MakeDBM();
+}
+
+DBM::UpdateLogger* CacheDBM::GetUpdateLogger() const {
+  return impl_->GetUpdateLogger();
+}
+
+void CacheDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  impl_->SetUpdateLogger(update_logger);
+}
+
+File* CacheDBM::GetInternalFile() const {
+  return impl_->GetInternalFile();
 }
 
 int64_t CacheDBM::GetEffectiveDataSize() {

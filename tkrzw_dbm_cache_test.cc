@@ -24,6 +24,7 @@
 #include "tkrzw_dbm.h"
 #include "tkrzw_dbm_cache.h"
 #include "tkrzw_dbm_test_common.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_lib_common.h"
 #include "tkrzw_str_util.h"
 
@@ -180,6 +181,31 @@ TEST_F(CacheDBMTest, LRURemove) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Clear());
   EXPECT_EQ(0, dbm.CountSimple());
   EXPECT_EQ(0, dbm.GetEffectiveDataSize());
+}
+
+TEST_F(CacheDBMTest, GetInternalFile) {
+  tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
+  const std::string file_path = tmp_dir.MakeUniquePath();
+  tkrzw::CacheDBM dbm(1024);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Open(file_path, true, tkrzw::File::OPEN_TRUNCATE));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Set("one", "first"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Set("two", "second"));
+  tkrzw::File* file = dbm.GetInternalFile();
+  EXPECT_EQ(0, file->GetSizeSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Close());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Open(file_path, true));
+  EXPECT_EQ(2, dbm.CountSimple());
+  EXPECT_EQ("first", dbm.GetSimple("one"));
+  EXPECT_EQ("second", dbm.GetSimple("two"));
+  const int64_t file_size = file->GetSizeSimple();
+  EXPECT_GT(file_size, 0);
+  EXPECT_EQ(dbm.GetFileSizeSimple(), file_size);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Close());
+}
+
+TEST_F(CacheDBMTest, UpdateLogger) {
+  tkrzw::CacheDBM dbm(1024);
+  UpdateLoggerTest(&dbm);
 }
 
 // END OF FILE

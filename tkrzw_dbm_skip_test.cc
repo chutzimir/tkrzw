@@ -20,6 +20,7 @@
 #include "tkrzw_dbm_skip.h"
 #include "tkrzw_dbm_skip_impl.h"
 #include "tkrzw_dbm_test_common.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_file_mmap.h"
 #include "tkrzw_file_pos.h"
@@ -51,6 +52,7 @@ class SkipDBMTest : public CommonDBMTest {
   void SkipDBMAutoRestoreTest(tkrzw::SkipDBM* dbm);
   void SkipDBMMergeTest(tkrzw::SkipDBM* dbm);
   void SkipDBMDirectIOTest(tkrzw::SkipDBM* dbm);
+  void SkipDBMUpdateLoggerTest(tkrzw::SkipDBM* dbm);
 };
 
 void SkipDBMTest::SkipDBMEmptyDatabaseTest(tkrzw::SkipDBM* dbm) {
@@ -64,7 +66,7 @@ void SkipDBMTest::SkipDBMEmptyDatabaseTest(tkrzw::SkipDBM* dbm) {
   EXPECT_FALSE(dbm->IsAutoRestored());
   EXPECT_EQ(0, dbm->CountSimple());
   EXPECT_EQ(128, dbm->GetFileSizeSimple());
-  EXPECT_GT(dbm->GetModificationTime(), 0);
+  EXPECT_GT(dbm->GetTimestampSimple(), 0);
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->SetDatabaseType(123));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->SetOpaqueMetadata("0123456789"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
@@ -76,7 +78,7 @@ void SkipDBMTest::SkipDBMEmptyDatabaseTest(tkrzw::SkipDBM* dbm) {
   EXPECT_FALSE(dbm->IsAutoRestored());
   EXPECT_EQ(0, dbm->CountSimple());
   EXPECT_EQ(128, dbm->GetFileSizeSimple());
-  EXPECT_GT(dbm->GetModificationTime(), 0);
+  EXPECT_GT(dbm->GetTimestampSimple(), 0);
   EXPECT_EQ(123, dbm->GetDatabaseType());
   EXPECT_EQ("0123456789", dbm->GetOpaqueMetadata().substr(0, 10));
   const auto& meta = dbm->Inspect();
@@ -653,6 +655,72 @@ void SkipDBMTest::SkipDBMProcessTest(tkrzw::SkipDBM* dbm) {
     const std::string value = tkrzw::StrUpperCase(std::string(5, c));
     EXPECT_EQ(value, dbm->GetSimple(key));
   }
+  for (char c = 'a'; c <= 'z'; c += 2) {
+    const std::string key(3, c);
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Remove(key));
+  }
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ(13, dbm->CountSimple());
+  std::map<std::string, std::string> pop_records;
+  int32_t num_empty_calls = 0;
+  class PopProc : public tkrzw::DBM::RecordProcessor {
+   public:
+    PopProc(std::map<std::string, std::string>* records, int32_t* num_empty_calls)
+        : records_(records), num_empty_calls_(num_empty_calls) {}
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      records_->emplace(key, value);
+      return REMOVE;
+    }
+    std::string_view ProcessEmpty(std::string_view key) override {
+      (*num_empty_calls_)++;
+      return NOOP;
+    }
+   private:
+    std::map<std::string, std::string>* records_;
+    int32_t* num_empty_calls_;
+  };
+  PopProc pop_proc(&pop_records, &num_empty_calls);
+  class GetProc : public tkrzw::DBM::RecordProcessor {
+   public:
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      last_key_ = key;
+      last_value_ = value;
+      return NOOP;
+    }
+    std::string LastKey() const {
+      return last_key_;
+    }
+    std::string LastValue() const {
+      return last_value_;
+    }
+   private:
+    std::string last_key_;
+    std::string last_value_;
+  };
+  GetProc get_proc;
+  while (true) {
+    tkrzw::Status status = dbm->ProcessFirst(&get_proc, false);
+    bool is_ok = false;
+    if (status == tkrzw::Status::SUCCESS) {
+      is_ok = true;
+    } else {
+      EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
+    }
+    status = dbm->ProcessFirst(&pop_proc, true);
+    if (status != tkrzw::Status::SUCCESS) {
+      EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
+      break;
+    }
+    if (is_ok) {
+      EXPECT_EQ(get_proc.LastValue(), tkrzw::SearchMap(pop_records, get_proc.LastKey(), ""));
+    }
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  }
+  EXPECT_EQ(13, pop_records.size());
+  EXPECT_EQ("BBBBB", pop_records["bbb"]);
+  EXPECT_EQ("ZZZZZ", pop_records["zzz"]);
+  EXPECT_EQ(0, num_empty_calls);
+  EXPECT_EQ(0, dbm->CountSimple());
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
 }
 
@@ -701,9 +769,9 @@ void SkipDBMTest::SkipDBMAutoRestoreTest(tkrzw::SkipDBM* dbm) {
       file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("two", "second"));
-  tkrzw::File* file = const_cast<tkrzw::File*>(dbm->GetInternalFile());
+  tkrzw::File* file = dbm->GetInternalFile();
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
-  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
+  EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Close());
   auto tmp_file = std::make_unique<tkrzw::MemoryMapParallelFile>();
   EXPECT_EQ(tkrzw::Status::SUCCESS, tmp_file->Open(file_path, true));
   EXPECT_EQ(tkrzw::Status::SUCCESS, tmp_file->Append("XYZ", 3));
@@ -720,7 +788,8 @@ void SkipDBMTest::SkipDBMAutoRestoreTest(tkrzw::SkipDBM* dbm) {
   EXPECT_EQ(2, dbm->CountSimple());
   EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Set("three", "third"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
-  tuning_params.restore_mode = tkrzw::SkipDBM::RESTORE_DEFAULT;
+  tuning_params.restore_mode =
+      tkrzw::SkipDBM::RESTORE_DEFAULT | tkrzw::SkipDBM::RESTORE_WITH_HARDSYNC;
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
       file_path, true, tkrzw::File::OPEN_DEFAULT, tuning_params));
   EXPECT_TRUE(dbm->IsHealthy());
@@ -866,6 +935,19 @@ void SkipDBMTest::SkipDBMDirectIOTest(tkrzw::SkipDBM* dbm) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
 }
 
+void SkipDBMTest::SkipDBMUpdateLoggerTest(tkrzw::SkipDBM* dbm) {
+  tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
+  const std::string file_path = tmp_dir.MakeUniquePath();
+  tkrzw::SkipDBM::TuningParameters tuning_params;
+  tuning_params.step_unit = 2;
+  tuning_params.max_level = 5;
+  tuning_params.restore_mode = tkrzw::SkipDBM::RESTORE_READ_ONLY;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
+      file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
+  UpdateLoggerTest(dbm);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
+}
+
 TEST_F(SkipDBMTest, EmptyDatabase) {
   tkrzw::SkipDBM dbm(std::make_unique<tkrzw::MemoryMapParallelFile>());
   SkipDBMEmptyDatabaseTest(&dbm);
@@ -927,6 +1009,11 @@ TEST_F(SkipDBMTest, DirectIO) {
             file->SetAccessStrategy(512, tkrzw::PositionalFile::ACCESS_DIRECT));
   tkrzw::SkipDBM dbm(std::move(file));
   SkipDBMDirectIOTest(&dbm);
+}
+
+TEST_F(SkipDBMTest, UpdateLogger) {
+  tkrzw::SkipDBM dbm(std::make_unique<tkrzw::MemoryMapParallelFile>());
+  SkipDBMUpdateLoggerTest(&dbm);
 }
 
 // END OF FILE

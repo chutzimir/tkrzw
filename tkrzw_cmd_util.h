@@ -46,6 +46,7 @@
 #include "tkrzw_dbm_tiny.h"
 #include "tkrzw_dbm_tree.h"
 #include "tkrzw_dbm_tree_impl.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_file_mmap.h"
 #include "tkrzw_file_pos.h"
@@ -55,8 +56,11 @@
 #include "tkrzw_index.h"
 #include "tkrzw_key_comparators.h"
 #include "tkrzw_lib_common.h"
+#include "tkrzw_logger.h"
+#include "tkrzw_message_queue.h"
 #include "tkrzw_str_util.h"
 #include "tkrzw_thread_util.h"
+#include "tkrzw_time_util.h"
 
 namespace tkrzw {
 
@@ -254,14 +258,6 @@ std::unique_ptr<File> MakeFileOrDie(
 void SetAccessStrategyOrDie(File* file, int64_t block_size,
                             bool is_direct_io, bool is_sync_io, bool is_padding,
                             bool is_pagecache);
-
-/**
- * Locks the memory of the beginning region or die.
- * @param file The file object.
- * @param size The size of the beginning region to lock.
- * @details If the operation is not supported, this does nothing.
- */
-void LockMemoryOfFileOrDie(File* file, size_t size);
 
 /**
  * Sets the head buffer of the positional access file.

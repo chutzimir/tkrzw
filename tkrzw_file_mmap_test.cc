@@ -34,7 +34,6 @@ template <class FILEIMPL>
 class MemoryMapFileTest : public CommonFileTest {
  protected:
   void ZoneTest(FILEIMPL* file);
-  void LockMemoryTest(FILEIMPL* file);
 };
 
 template <class FILEIMPL>
@@ -81,30 +80,6 @@ void MemoryMapFileTest<FILEIMPL>::ZoneTest(FILEIMPL* file) {
   EXPECT_EQ("abc00yz", content);
 }
 
-template <class FILEIMPL>
-void MemoryMapFileTest<FILEIMPL>::LockMemoryTest(FILEIMPL* file) {
-  tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
-  const std::string file_path = tmp_dir.MakeUniquePath();
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->SetAllocationStrategy(1, 2));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Open(file_path, true));
-  const std::string data(4096, 'z');
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->LockMemory(4096));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->LockMemory(8192));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Truncate(4096));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->LockMemory(4096));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size()));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
-}
-
 class MemoryMapParallelFileTest : public MemoryMapFileTest<tkrzw::MemoryMapParallelFile> {};
 
 TEST_F(MemoryMapParallelFileTest, Attributes) {
@@ -116,6 +91,11 @@ TEST_F(MemoryMapParallelFileTest, Attributes) {
 TEST_F(MemoryMapParallelFileTest, EmptyFile) {
   tkrzw::MemoryMapParallelFile file;
   EmptyFileTest(&file);
+}
+
+TEST_F(MemoryMapParallelFileTest, SmallFile) {
+  tkrzw::MemoryMapParallelFile file;
+  SmallFileTest(&file);
 }
 
 TEST_F(MemoryMapParallelFileTest, SimpleRead) {
@@ -183,11 +163,6 @@ TEST_F(MemoryMapParallelFileTest, Zone) {
   ZoneTest(&file);
 }
 
-TEST_F(MemoryMapParallelFileTest, LockMemory) {
-  tkrzw::MemoryMapParallelFile file;
-  LockMemoryTest(&file);
-}
-
 class MemoryMapAtomicFileTest : public MemoryMapFileTest<tkrzw::MemoryMapAtomicFile> {};
 
 TEST_F(MemoryMapAtomicFileTest, Attributes) {
@@ -199,6 +174,11 @@ TEST_F(MemoryMapAtomicFileTest, Attributes) {
 TEST_F(MemoryMapAtomicFileTest, EmptyFile) {
   tkrzw::MemoryMapAtomicFile file;
   EmptyFileTest(&file);
+}
+
+TEST_F(MemoryMapAtomicFileTest, SmallFile) {
+  tkrzw::MemoryMapAtomicFile file;
+  SmallFileTest(&file);
 }
 
 TEST_F(MemoryMapAtomicFileTest, SimpleRead) {
@@ -264,11 +244,6 @@ TEST_F(MemoryMapAtomicFileTest, Rename) {
 TEST_F(MemoryMapAtomicFileTest, Zone) {
   tkrzw::MemoryMapAtomicFile file;
   ZoneTest(&file);
-}
-
-TEST_F(MemoryMapAtomicFileTest, LockMemory) {
-  tkrzw::MemoryMapAtomicFile file;
-  LockMemoryTest(&file);
 }
 
 // END OF FILE

@@ -33,6 +33,7 @@
 #include "tkrzw_lib_common.h"
 #include "tkrzw_str_util.h"
 #include "tkrzw_thread_util.h"
+#include "tkrzw_time_util.h"
 
 using namespace tkrzw;
 
@@ -50,8 +51,10 @@ const int64_t TKRZW_INT64MIN = INT64MIN;
 
 const int64_t TKRZW_INT64MAX = INT64MAX;
 
-thread_local Status last_status(Status::SUCCESS);
-thread_local std::string last_message;
+static thread_local Status last_status(Status::SUCCESS);
+static thread_local std::string last_message;
+
+const char* const TKRZW_ANY_DATA = (char*)-1;
 
 const char* const TKRZW_REC_PROC_NOOP = (char*)-1;
 
@@ -279,6 +282,25 @@ char* tkrzw_future_get_str(TkrzwFuture* future, int32_t* size) {
   return value_ptr;
 }
 
+TkrzwKeyValuePair* tkrzw_future_get_str_pair(TkrzwFuture* future) {
+  assert(future != nullptr);
+  StatusFuture* xfuture = reinterpret_cast<StatusFuture*>(future);
+  const auto& result = xfuture->GetStringPair();
+  last_status = result.first;
+  const auto& record = result.second;
+  TkrzwKeyValuePair* elem = static_cast<TkrzwKeyValuePair*>(
+      xmalloc(sizeof(TkrzwKeyValuePair) + record.first.size() + record.second.size() + 2));
+  char* key_ptr = reinterpret_cast<char*>(elem + 1);
+  std::memcpy(key_ptr, record.first.c_str(), record.first.size() + 1);
+  char* value_ptr = key_ptr + record.first.size() + 1;
+  std::memcpy(value_ptr, record.second.c_str(), record.second.size() + 1);
+  elem->key_ptr = key_ptr;
+  elem->key_size = record.first.size();
+  elem->value_ptr = value_ptr;
+  elem->value_size = record.second.size();
+  return elem;
+}
+
 TkrzwStr* tkrzw_future_get_str_array(TkrzwFuture* future, int32_t* num_elems) {
   assert(future != nullptr);
   StatusFuture* xfuture = reinterpret_cast<StatusFuture*>(future);
@@ -346,10 +368,14 @@ TkrzwDBM* tkrzw_dbm_open(const char* path, bool writable, const char* params) {
   if (tkrzw::StrToBool(tkrzw::SearchMap(xparams, "no_lock", "false"))) {
     open_options |= tkrzw::File::OPEN_NO_LOCK;
   }
+  if (tkrzw::StrToBool(tkrzw::SearchMap(xparams, "sync_hard", "false"))) {
+    open_options |= tkrzw::File::OPEN_SYNC_HARD;
+  }
   xparams.erase("truncate");
   xparams.erase("no_create");
   xparams.erase("no_wait");
   xparams.erase("no_lock");
+  xparams.erase("sync_hard");
   ParamDBM* dbm = nullptr;
   if (num_shards >= 0) {
     dbm = new tkrzw::ShardDBM();
@@ -649,10 +675,14 @@ bool tkrzw_dbm_compare_exchange(
   if (key_size < 0) {
     key_size = std::strlen(key_ptr);
   }
-  if (expected_ptr != nullptr && expected_size < 0) {
+  if (expected_ptr == TKRZW_ANY_DATA) {
+    expected_ptr = DBM::ANY_DATA.data();
+  } else if (expected_ptr != nullptr && expected_size < 0) {
     expected_size = std::strlen(expected_ptr);
   }
-  if (desired_ptr != nullptr && desired_size < 0) {
+  if (desired_ptr == TKRZW_ANY_DATA) {
+    desired_ptr = DBM::ANY_DATA.data();
+  } else if (desired_ptr != nullptr && desired_size < 0) {
     desired_size = std::strlen(desired_ptr);
   }
   ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
@@ -660,6 +690,41 @@ bool tkrzw_dbm_compare_exchange(
       std::string_view(key_ptr, key_size), std::string_view(expected_ptr, expected_size),
       std::string_view(desired_ptr, desired_size));
   return last_status == Status::SUCCESS;
+}
+
+char* tkrzw_dbm_compare_exchange_and_get(
+    TkrzwDBM* dbm, const char* key_ptr, int32_t key_size,
+    const char* expected_ptr, int32_t expected_size,
+    const char* desired_ptr, int32_t desired_size, int32_t* actual_size) {
+  assert(dbm != nullptr && key_ptr != nullptr);
+  if (key_size < 0) {
+    key_size = std::strlen(key_ptr);
+  }
+  if (expected_ptr == TKRZW_ANY_DATA) {
+    expected_ptr = DBM::ANY_DATA.data();
+  } else if (expected_ptr != nullptr && expected_size < 0) {
+    expected_size = std::strlen(expected_ptr);
+  }
+  if (desired_ptr == TKRZW_ANY_DATA) {
+    desired_ptr = DBM::ANY_DATA.data();
+  } else if (desired_ptr != nullptr && desired_size < 0) {
+    desired_size = std::strlen(desired_ptr);
+  }
+  ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
+  std::string actual;
+  bool found = false;
+  last_status = xdbm->CompareExchange(
+      std::string_view(key_ptr, key_size), std::string_view(expected_ptr, expected_size),
+      std::string_view(desired_ptr, desired_size), &actual, &found);
+  char* actual_ptr = nullptr;
+  if (found) {
+    actual_ptr = static_cast<char*>(xmalloc(actual.size() + 1));
+    std::memcpy(actual_ptr, actual.c_str(), actual.size() + 1);
+    if (actual_size != nullptr) {
+      *actual_size = actual.size();
+    }
+  }
+  return actual_ptr;
 }
 
 int64_t tkrzw_dbm_increment(
@@ -711,10 +776,14 @@ bool tkrzw_dbm_compare_exchange_multi(
     const int32_t key_size =
         key_value_pair.key_size < 0 ? strlen(key_value_pair.key_ptr) : key_value_pair.key_size;
     xpair.first = std::string_view(key_value_pair.key_ptr, key_size);
-    const int32_t value_size =
-        key_value_pair.value_ptr != nullptr && key_value_pair.value_size < 0 ?
-        strlen(key_value_pair.value_ptr) : key_value_pair.value_size;
-    xpair.second = std::string_view(key_value_pair.value_ptr, value_size);
+    const char* value_ptr = key_value_pair.value_ptr;
+    int32_t value_size = key_value_pair.value_size;
+    if (value_ptr == TKRZW_ANY_DATA) {
+      value_ptr = DBM::ANY_DATA.data();
+    } else if (value_ptr != nullptr && value_size < 0) {
+      value_size = strlen(value_ptr);
+    }
+    xpair.second = std::string_view(value_ptr, value_size);
   }
   std::vector<std::pair<std::string_view, std::string_view>> desired_vec(num_desired);
   for (int32_t i = 0; i < num_desired; i++) {
@@ -730,6 +799,93 @@ bool tkrzw_dbm_compare_exchange_multi(
   }
   ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
   last_status = xdbm->CompareExchangeMulti(expected_vec, desired_vec);
+  return last_status == Status::SUCCESS;
+}
+
+bool tkrzw_dbm_rekey(
+    TkrzwDBM* dbm, const char* old_key_ptr, int32_t old_key_size,
+    const char* new_key_ptr, int32_t new_key_size, bool overwrite, bool copying) {
+  assert(dbm != nullptr && old_key_ptr != nullptr && new_key_ptr != nullptr);
+  if (old_key_size < 0) {
+    old_key_size = std::strlen(old_key_ptr);
+  }
+  if (new_key_size < 0) {
+    new_key_size = std::strlen(new_key_ptr);
+  }
+  ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
+  last_status = xdbm->Rekey(std::string_view(old_key_ptr, old_key_size),
+                            std::string_view(new_key_ptr, new_key_size), overwrite, copying);
+  return last_status == Status::SUCCESS;
+}
+
+bool tkrzw_dbm_process_first(
+    TkrzwDBM* dbm, tkrzw_record_processor proc, void* proc_arg, bool writable) {
+  assert(dbm != nullptr && proc != nullptr);
+  ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
+  RecordProcessorWrapper xproc;
+  xproc.proc = proc;
+  xproc.arg = proc_arg;
+  last_status = xdbm->ProcessFirst(&xproc, writable);
+  return last_status == Status::SUCCESS;
+}
+
+bool tkrzw_dbm_pop_first(TkrzwDBM* dbm, char** key_ptr, int32_t* key_size,
+                         char** value_ptr, int32_t* value_size) {
+  assert(dbm != nullptr);
+  ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
+  bool rv = false;
+  if (key_ptr == nullptr && value_ptr == nullptr) {
+    last_status = xdbm->PopFirst();
+    rv = last_status == Status::SUCCESS;
+  } else if (value_ptr == nullptr) {
+    std::string key;
+    last_status = xdbm->PopFirst(&key);
+    if (last_status == Status::SUCCESS) {
+      *key_ptr = static_cast<char*>(xmalloc(key.size() + 1));
+      std::memcpy(*key_ptr, key.c_str(), key.size() + 1);
+      if (key_size != nullptr) {
+        *key_size = key.size();
+      }
+      rv = true;
+    }
+  } else if (key_ptr == nullptr) {
+    std::string value;
+    last_status = xdbm->PopFirst(nullptr, &value);
+    if (last_status == Status::SUCCESS) {
+      *value_ptr = static_cast<char*>(xmalloc(value.size() + 1));
+      std::memcpy(*value_ptr, value.c_str(), value.size() + 1);
+      if (value_size != nullptr) {
+        *value_size = value.size();
+      }
+      rv = true;
+    }
+  } else {
+    std::string key, value;
+    last_status = xdbm->PopFirst(&key, &value);
+    if (last_status == Status::SUCCESS) {
+      *key_ptr = static_cast<char*>(xmalloc(key.size() + 1));
+      std::memcpy(*key_ptr, key.c_str(), key.size() + 1);
+      if (key_size != nullptr) {
+        *key_size = key.size();
+      }
+      *value_ptr = static_cast<char*>(xmalloc(value.size() + 1));
+      std::memcpy(*value_ptr, value.c_str(), value.size() + 1);
+      if (value_size != nullptr) {
+        *value_size = value.size();
+      }
+      rv = true;
+    }
+  }
+  return rv;
+}
+
+bool tkrzw_dbm_push_last(TkrzwDBM* dbm, const char* value_ptr, int32_t value_size, double wtime) {
+  assert(dbm != nullptr && value_ptr != nullptr);
+  if (value_size < 0) {
+    value_size = std::strlen(value_ptr);
+  }
+  ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
+  last_status = xdbm->PushLast(std::string_view(value_ptr, value_size), wtime);
   return last_status == Status::SUCCESS;
 }
 
@@ -779,6 +935,17 @@ char* tkrzw_dbm_get_file_path(TkrzwDBM* dbm) {
   return path_ptr;
 }
 
+double tkrzw_dbm_get_timestamp(TkrzwDBM* dbm) {
+  assert(dbm != nullptr);
+  ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
+  double timestamp = 0;
+  last_status = xdbm->GetTimestamp(&timestamp);
+  if (last_status != Status::SUCCESS) {
+    return DOUBLENAN;
+  }
+  return timestamp;
+}
+
 bool tkrzw_dbm_clear(TkrzwDBM* dbm) {
   assert(dbm != nullptr);
   ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
@@ -824,10 +991,10 @@ bool tkrzw_dbm_synchronize(
   return last_status == Status::SUCCESS;
 }
 
-bool tkrzw_dbm_copy_file_data(TkrzwDBM* dbm, const char* dest_path) {
+bool tkrzw_dbm_copy_file_data(TkrzwDBM* dbm, const char* dest_path, bool sync_hard) {
   assert(dbm != nullptr && dest_path != nullptr);
   ParamDBM* xdbm = reinterpret_cast<ParamDBM*>(dbm);
-  last_status = xdbm->CopyFileData(dest_path);
+  last_status = xdbm->CopyFileData(dest_path, sync_hard);
   return last_status == Status::SUCCESS;
 }
 
@@ -838,7 +1005,6 @@ bool tkrzw_dbm_export(TkrzwDBM* dbm, TkrzwDBM* dest_dbm) {
   last_status = xdbm->Export(dest_xdbm);
   return last_status == Status::SUCCESS;
 }
-
 
 bool tkrzw_dbm_export_to_flat_records(TkrzwDBM* dbm, TkrzwFile* dest_file) {
   assert(dbm != nullptr && dest_file != nullptr);
@@ -1116,6 +1282,57 @@ bool tkrzw_dbm_iter_remove(TkrzwDBMIter* iter) {
   return last_status == Status::SUCCESS;
 }
 
+bool tkrzw_dbm_iter_step(
+    TkrzwDBMIter* iter, char** key_ptr, int32_t* key_size,
+    char** value_ptr, int32_t* value_size) {
+  assert(iter != nullptr);
+  DBM::Iterator* xiter = reinterpret_cast<DBM::Iterator*>(iter);
+  bool rv = false;
+  if (key_ptr == nullptr && value_ptr == nullptr) {
+    last_status = xiter->Step();
+    rv = last_status == Status::SUCCESS;
+  } else if (value_ptr == nullptr) {
+    std::string key;
+    last_status = xiter->Step(&key);
+    if (last_status == Status::SUCCESS) {
+      *key_ptr = static_cast<char*>(xmalloc(key.size() + 1));
+      std::memcpy(*key_ptr, key.c_str(), key.size() + 1);
+      if (key_size != nullptr) {
+        *key_size = key.size();
+      }
+      rv = true;
+    }
+  } else if (key_ptr == nullptr) {
+    std::string value;
+    last_status = xiter->Step(nullptr, &value);
+    if (last_status == Status::SUCCESS) {
+      *value_ptr = static_cast<char*>(xmalloc(value.size() + 1));
+      std::memcpy(*value_ptr, value.c_str(), value.size() + 1);
+      if (value_size != nullptr) {
+        *value_size = value.size();
+      }
+      rv = true;
+    }
+  } else {
+    std::string key, value;
+    last_status = xiter->Step(&key, &value);
+    if (last_status == Status::SUCCESS) {
+      *key_ptr = static_cast<char*>(xmalloc(key.size() + 1));
+      std::memcpy(*key_ptr, key.c_str(), key.size() + 1);
+      if (key_size != nullptr) {
+        *key_size = key.size();
+      }
+      *value_ptr = static_cast<char*>(xmalloc(value.size() + 1));
+      std::memcpy(*value_ptr, value.c_str(), value.size() + 1);
+      if (value_size != nullptr) {
+        *value_size = value.size();
+      }
+      rv = true;
+    }
+  }
+  return rv;
+}
+
 bool tkrzw_dbm_restore_database(
     const char* old_file_path, const char* new_file_path,
     const char* class_name, int64_t end_offset) {
@@ -1278,10 +1495,14 @@ TkrzwFuture* tkrzw_async_dbm_compare_exchange(
   if (key_size < 0) {
     key_size = std::strlen(key_ptr);
   }
-  if (expected_ptr != nullptr && expected_size < 0) {
+  if (expected_ptr == TKRZW_ANY_DATA) {
+    expected_ptr = DBM::ANY_DATA.data();
+  } else if (expected_ptr != nullptr && expected_size < 0) {
     expected_size = std::strlen(expected_ptr);
   }
-  if (desired_ptr != nullptr && desired_size < 0) {
+  if (desired_ptr == TKRZW_ANY_DATA) {
+    desired_ptr = DBM::ANY_DATA.data();
+  } else if (desired_ptr != nullptr && desired_size < 0) {
     desired_size = std::strlen(desired_ptr);
   }
   AsyncDBM* xasync = reinterpret_cast<AsyncDBM*>(async);
@@ -1312,10 +1533,14 @@ TkrzwFuture* tkrzw_async_dbm_compare_exchange_multi(
     const int32_t key_size =
         key_value_pair.key_size < 0 ? strlen(key_value_pair.key_ptr) : key_value_pair.key_size;
     xpair.first = std::string_view(key_value_pair.key_ptr, key_size);
-    const int32_t value_size =
-        key_value_pair.value_ptr != nullptr && key_value_pair.value_size < 0 ?
-        strlen(key_value_pair.value_ptr) : key_value_pair.value_size;
-    xpair.second = std::string_view(key_value_pair.value_ptr, value_size);
+    const char* value_ptr = key_value_pair.value_ptr;
+    int32_t value_size = key_value_pair.value_size;
+    if (value_ptr == TKRZW_ANY_DATA) {
+      value_ptr = DBM::ANY_DATA.data();
+    } else if (value_ptr != nullptr && value_size < 0) {
+      value_size = strlen(value_ptr);
+    }
+    xpair.second = std::string_view(value_ptr, value_size);
   }
   std::vector<std::pair<std::string_view, std::string_view>> desired_vec(num_desired);
   for (int32_t i = 0; i < num_desired; i++) {
@@ -1332,6 +1557,39 @@ TkrzwFuture* tkrzw_async_dbm_compare_exchange_multi(
   AsyncDBM* xasync = reinterpret_cast<AsyncDBM*>(async);
   return reinterpret_cast<TkrzwFuture*>(new StatusFuture(
       xasync->CompareExchangeMulti(expected_vec, desired_vec)));
+}
+
+TkrzwFuture* tkrzw_async_dbm_rekey(
+    TkrzwAsyncDBM* async, const char* old_key_ptr, int32_t old_key_size,
+    const char* new_key_ptr, int32_t new_key_size, bool overwrite, bool copying) {
+  assert(async != nullptr && old_key_ptr != nullptr && new_key_ptr != nullptr);
+  if (old_key_size < 0) {
+    old_key_size = std::strlen(old_key_ptr);
+  }
+  if (new_key_size < 0) {
+    new_key_size = std::strlen(new_key_ptr);
+  }
+  AsyncDBM* xasync = reinterpret_cast<AsyncDBM*>(async);
+  return reinterpret_cast<TkrzwFuture*>(new StatusFuture(xasync->Rekey(
+      std::string_view(old_key_ptr, old_key_size),
+      std::string_view(new_key_ptr, new_key_size), overwrite, copying)));
+}
+
+TkrzwFuture* tkrzw_async_dbm_pop_first(TkrzwAsyncDBM* async) {
+  assert(async != nullptr);
+  AsyncDBM* xasync = reinterpret_cast<AsyncDBM*>(async);
+  return reinterpret_cast<TkrzwFuture*>(new StatusFuture(xasync->PopFirst()));
+}
+
+TkrzwFuture* tkrzw_async_dbm_push_last(
+    TkrzwAsyncDBM* async, const char* value_ptr, int32_t value_size, double wtime) {
+  assert(async != nullptr && value_ptr != nullptr);
+  if (value_size < 0) {
+    value_size = std::strlen(value_ptr);
+  }
+  AsyncDBM* xasync = reinterpret_cast<AsyncDBM*>(async);
+  return reinterpret_cast<TkrzwFuture*>(new StatusFuture(xasync->PushLast(
+      std::string_view(value_ptr, value_size), wtime)));
 }
 
 TkrzwFuture* tkrzw_async_dbm_clear(TkrzwAsyncDBM* async) {
@@ -1356,10 +1614,12 @@ TkrzwFuture* tkrzw_async_dbm_synchronize(
       xasync->Synchronize(hard, nullptr, xparams)));
 }
 
-TkrzwFuture* tkrzw_async_dbm_copy_file_data(TkrzwAsyncDBM* async, const char* dest_path) {
+TkrzwFuture* tkrzw_async_dbm_copy_file_data(
+    TkrzwAsyncDBM* async, const char* dest_path, bool sync_hard) {
   assert(async != nullptr && dest_path != nullptr);
   AsyncDBM* xasync = reinterpret_cast<AsyncDBM*>(async);
-  return reinterpret_cast<TkrzwFuture*>(new StatusFuture(xasync->CopyFileData(dest_path)));
+  return reinterpret_cast<TkrzwFuture*>(new StatusFuture(
+      xasync->CopyFileData(dest_path, sync_hard)));
 }
 
 TkrzwFuture* tkrzw_async_dbm_export(TkrzwAsyncDBM* async, TkrzwDBM* dest_dbm) {
@@ -1415,6 +1675,9 @@ TkrzwFile* tkrzw_file_open(const char* path, bool writable, const char* params) 
   }
   if (tkrzw::StrToBool(tkrzw::SearchMap(xparams, "no_lock", "false"))) {
     open_options |= tkrzw::File::OPEN_NO_LOCK;
+  }
+  if (tkrzw::StrToBool(tkrzw::SearchMap(xparams, "sync_hard", "false"))) {
+    open_options |= tkrzw::File::OPEN_SYNC_HARD;
   }
   PolyFile* file = new tkrzw::PolyFile();
   last_status = file->OpenAdvanced(path, writable, open_options, xparams);

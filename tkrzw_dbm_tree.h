@@ -64,12 +64,12 @@ class TreeDBM final : public DBM {
    * cannot be shared by multiple threads.
    */
   class Iterator final : public DBM::Iterator {
-    friend class tkrzw::TreeDBM;
+    friend class TreeDBM;
    public:
     /**
      * Destructor.
      */
-    virtual ~Iterator();
+    ~Iterator();
 
     /**
      * Copy and assignment are disabled.
@@ -221,7 +221,7 @@ class TreeDBM final : public DBM {
   /**
    * Destructor.
    */
-  virtual ~TreeDBM();
+  ~TreeDBM();
 
   /**
    * Copy and assignment are disabled.
@@ -290,6 +290,19 @@ class TreeDBM final : public DBM {
       bool writable) override;
 
   /**
+   * Processes the first record with a processor.
+   * @param proc The pointer to the processor object.
+   * @param writable True if the processor can edit the record.
+   * @return The result status.
+   * @details Precondition: The database is opened.  The writable parameter should be
+   * consistent to the open mode.
+   * @details If the first record exists, the ProcessFull of the processor is called.
+   * Otherwise, this method fails and no method of the processor is called.  The first record
+   * has the lowest key of all.
+   */
+  Status ProcessFirst(RecordProcessor* proc, bool writable) override;
+
+  /**
    * Processes each and every record in the database with a processor.
    * @param proc The pointer to the processor object.
    * @param writable True if the processor can edit the record.
@@ -317,6 +330,16 @@ class TreeDBM final : public DBM {
    * @details Precondition: The database is opened.
    */
   Status GetFileSize(int64_t* size) override;
+
+  /**
+   * Gets the timestamp in seconds of the last modified time.
+   * @param timestamp The pointer to a double object to contain the timestamp.
+   * @return The result status.
+   * @details Precondition: The database is opened.
+   * @details The timestamp is updated when the database opened in the writable mode is closed
+   * or synchronized, even if no updating opertion is done.
+   */
+  Status GetTimestamp(double* timestamp) override;
 
   /**
    * Gets the path of the database file.
@@ -348,6 +371,10 @@ class TreeDBM final : public DBM {
    * Rebuilds the entire database, in an advanced way.
    * @param tuning_params A structure for tuning parameters.  The default value of each
    * parameter means that the current setting is succeeded or calculated implicitly.
+   * @param skip_broken_records If true, the operation continues even if there are broken records
+   * which can be skipped.
+   * @param sync_hard True to do physical synchronization with the hardware before finishing the
+   * rebuilt file.
    * @return The result status.
    * @details Precondition: The database is opened as writable.
    * @details Rebuilding a database is useful to reduce the size of the file by solving
@@ -355,7 +382,9 @@ class TreeDBM final : public DBM {
    * rebuilt file on the spot.  Tuning parameters for B+ tree are reflected gradually while
    * updating the database later.  The comparator of record keys cannot be changed.
    */
-  Status RebuildAdvanced(const TuningParameters& tuning_params = TuningParameters());
+  Status RebuildAdvanced(
+      const TuningParameters& tuning_params = TuningParameters(),
+      bool skip_broken_records = false, bool sync_hard = false);
 
   /**
    * Checks whether the database should be rebuilt.
@@ -430,12 +459,26 @@ class TreeDBM final : public DBM {
   std::unique_ptr<DBM> MakeDBM() const override;
 
   /**
+   * Gets the logger to write all update operations.
+   * @return The update logger if it has been set or nullptr if it hasn't.
+   */
+  UpdateLogger* GetUpdateLogger() const override;
+
+  /**
+   * Sets the logger to write all update operations.
+   * @param update_logger The pointer to the update logger object.  Ownership is not taken.
+   * If it is nullptr, no logger is used.
+   * @details Precondition: The database is not opened.
+   */
+  void SetUpdateLogger(UpdateLogger* update_logger) override;
+
+  /**
    * Gets the pointer to the internal file object.
    * @return The pointer to the internal file object.
    * @details Accessing the internal file viorates encapsulation policy.  This should be used
    * only for testing and debugging.
    */
-  const File* GetInternalFile() const;
+  File* GetInternalFile() const;
 
   /**
    * Gets the effective data size.
@@ -445,13 +488,6 @@ class TreeDBM final : public DBM {
    * figure might deviate if auto restore happens.
    */
   int64_t GetEffectiveDataSize();
-
-  /**
-   * Gets the last modification time of the database.
-   * @return The last modification time of the UNIX epoch, or -1 on failure.
-   * @details Precondition: The database is opened.
-   */
-  double GetModificationTime();
 
   /**
    * Gets the database type
@@ -487,10 +523,16 @@ class TreeDBM final : public DBM {
 
   /**
    * Gets the comparator of record keys.
-   * @return the key comparator function, or nullptr on failure.
+   * @return The key comparator function, or nullptr on failure.
    * @details Precondition: The database is opened.
    */
   KeyComparator GetKeyComparator() const;
+
+  /**
+   * Validate all buckets in the hash table.
+   * @return The result status.
+   */
+  Status ValidateHashBuckets();
 
   /**
    * Validates records in a region.
@@ -541,7 +583,7 @@ class TreeDBM final : public DBM {
 
  private:
   /** Pointer to the actual implementation. */
-  class TreeDBMImpl* impl_;
+  TreeDBMImpl* impl_;
 };
 
 }  // namespace tkrzw

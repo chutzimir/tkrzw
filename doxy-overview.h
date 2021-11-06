@@ -78,8 +78,9 @@ namespace tkrzw {}
  * @file tkrzw_lib_common.h Common library features.
  * @file tkrzw_str_util.h String utilities.
  * @file tkrzw_hash_util.h Hash utilities.
- * @file tkrzw_cmd_util.h Command-line utilities.
+ * @file tkrzw_time_util.h Time utilities.
  * @file tkrzw_thread_util.h Threading utilities.
+ * @file tkrzw_logger.h Logger interface and implementations.
  * @file tkrzw_compress.h Data compression functions.
  * @file tkrzw_containers.h Miscellaneous data containers.
  * @file tkrzw_key_comparators.h Built-in comparators for record keys.
@@ -89,7 +90,9 @@ namespace tkrzw {}
  * @file tkrzw_file_mmap.h File implementations by memory mapping.
  * @file tkrzw_file_pos.h File implementations by positional access.
  * @file tkrzw_file_poly.h Polymorphic file adapter.
+ * @file tkrzw_message_queue.h Message queue on the file stream.
  * @file tkrzw_dbm.h Database manager interface.
+ * @file tkrzw_dbm_ulog.h DBM update logger implementations.
  * @file tkrzw_dbm_common_impl.h Common implementation components for database managers.
  * @file tkrzw_dbm_hash_impl.h Implementation components for the hash database manager.
  * @file tkrzw_dbm_hash.h File database manager implementation based on hash table.
@@ -105,6 +108,7 @@ namespace tkrzw {}
  * @file tkrzw_dbm_shard.h Sharding database manager adapter.
  * @file tkrzw_dbm_async.h Asynchronous database manager adapter.
  * @file tkrzw_index.h Secondary index implementations.
+ * @file tkrzw_cmd_util.h Command-line utilities.
  * @file tkrzw_langc.h C language binding of Tkrzw.
  */
 

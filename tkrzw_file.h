@@ -53,6 +53,8 @@ class File {
     OPEN_NO_WAIT = 1 << 2,
     /** To omit file locking. */
     OPEN_NO_LOCK = 1 << 3,
+    /** To do physical synchronization when closing. */
+    OPEN_SYNC_HARD = 1 << 4,
   };
 
   /**
@@ -167,7 +169,9 @@ class File {
    * @param size The new size of the file.
    * @return The result status.
    * @details This doesn't modify the actual file but modifies the internal length parameter,
-   * which affects behavior of Close, Synchronize, Append, Expand, and GetSize.
+   * which affects behavior of Close, Synchronize, Append, Expand, and GetSize.  If the
+   * specified size is more than the actual file size, the operation fails.
+   size,
    */
   virtual Status TruncateFakely(int64_t size) = 0;
 
@@ -247,6 +251,12 @@ class File {
    * @details This should be called if the file is overwritten by external operations.
    */
   virtual Status DisablePathOperations() = 0;
+
+  /**
+   * Checks whether the file is open.
+   * @return True if the file is open, or false if not.
+   */
+  virtual bool IsOpen() const = 0;
 
   /**
    * Checks whether operations are done by memory mapping.

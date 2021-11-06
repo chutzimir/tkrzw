@@ -24,6 +24,7 @@
 #include "tkrzw_dbm_std.h"
 #include "tkrzw_dbm_tiny.h"
 #include "tkrzw_dbm_tree.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_file_mmap.h"
 #include "tkrzw_file_pos.h"
@@ -34,7 +35,28 @@
 
 namespace tkrzw {
 
-ShardDBM::ShardDBM() : dbms_(), open_(false), path_() {}
+static Status MakeOwnedUpdateLogger(
+    std::map<std::string, std::string>* params,
+    std::unique_ptr<MessageQueue>* ulog_mq, std::unique_ptr<DBM::UpdateLogger>* ulog) {
+  Status status(Status::SUCCESS);
+  const std::string prefix = SearchMap(*params, "ulog_prefix", "");
+  const int64_t max_file_size = StrToIntMetric(SearchMap(*params, "ulog_max_file_size", "1Gi"));
+  const int32_t server_id = StrToIntMetric(SearchMap(*params, "ulog_server_id", "0"));
+  const int32_t dbm_index = StrToIntMetric(SearchMap(*params, "ulog_dbm_index", "0"));
+  if (!prefix.empty() && max_file_size > 0) {
+    *ulog_mq = std::make_unique<MessageQueue>();
+    status |= ulog_mq->get()->Open(prefix, max_file_size);
+    *ulog = std::make_unique<DBMUpdateLoggerMQ>(ulog_mq->get(), server_id, dbm_index);
+  }
+  params->erase("ulog_prefix");
+  params->erase("ulog_max_file_size");
+  params->erase("ulog_server_id");
+  params->erase("ulog_dbm_index");
+  return status;
+}
+
+ShardDBM::ShardDBM()
+    : dbms_(), ulog_mq_(nullptr), ulog_(nullptr), open_(false), path_(), ulog_second_() {}
 
 ShardDBM::~ShardDBM() {
   if (open_) {
@@ -63,7 +85,14 @@ Status ShardDBM::OpenAdvanced(
   for (int32_t i = 0; i < num_shards; i++) {
     dbms_.emplace_back(std::make_unique<PolyDBM>());
   }
-  auto mod_params = params;
+  std::map<std::string, std::string> mod_params, ulog_params;
+  for (const auto& param : params) {
+    if (StrBeginsWith(param.first, "ulog_")) {
+      ulog_params.emplace(param);
+    } else {
+      mod_params.emplace(param);
+    }
+  }
   mod_params.erase("num_shards");
   for (int32_t i = 0; i < static_cast<int32_t>(dbms_.size()); i++) {
     std::string shard_path;
@@ -78,8 +107,24 @@ Status ShardDBM::OpenAdvanced(
       return status;
     }
   }
+  Status status = MakeOwnedUpdateLogger(&ulog_params, &ulog_mq_, &ulog_);
+  if (!ulog_params.empty()) {
+    status |= Status(Status::INVALID_ARGUMENT_ERROR,
+                     StrCat("unsupported parameter: ", ulog_params.begin()->first));
+  }
+  if (status != Status::SUCCESS) {
+    ulog_.reset(nullptr);
+    ulog_mq_.reset(nullptr);
+    for (int32_t i = dbms_.size() - 1; i >= 0; i--) {
+      dbms_[i]->Close();
+    }
+    return status;
+  }
   open_ = true;
   path_ = path;
+  if (ulog_ != nullptr) {
+    SetUpdateLogger(ulog_.get());
+  }
   return Status(Status::SUCCESS);
 }
 
@@ -88,6 +133,13 @@ Status ShardDBM::Close() {
     return Status(Status::PRECONDITION_ERROR, "not opened database");
   }
   Status status(Status::SUCCESS);
+  if (ulog_ != nullptr) {
+    ulog_.reset(nullptr);
+  }
+  if (ulog_mq_ != nullptr) {
+    status |= ulog_mq_->Close();
+    ulog_mq_.reset(nullptr);
+  }
   for (int32_t i = dbms_.size() - 1; i >= 0; i--) {
     status |= dbms_[i]->Close();
   }
@@ -143,8 +195,18 @@ Status ShardDBM::Append(std::string_view key, std::string_view value, std::strin
   return dbm->Append(key, value, delim);
 }
 
+Status ShardDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  assert(proc != nullptr);
+  std::unique_ptr<ShardDBM::Iterator> iter(new Iterator(&dbms_));
+  Status status = iter->First();
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  return iter->Process(proc, writable);
+}
+
 Status ShardDBM::ProcessMulti(
-    const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
     bool writable) {
   if (!open_) {
     return Status(Status::PRECONDITION_ERROR, "not opened database");
@@ -217,7 +279,8 @@ Status ShardDBM::CompareExchangeMulti(
       if (*status_ != Status::SUCCESS) {
         return NOOP;
       }
-      if (expected_.data() == nullptr || expected_ != value) {
+      if (expected_.data() == nullptr ||
+          (expected_.data() != ANY_DATA.data() && expected_ != value)) {
         *status_ = Status(Status::INFEASIBLE_ERROR);
         return NOOP;
       }
@@ -239,7 +302,6 @@ Status ShardDBM::CompareExchangeMulti(
       }
       return NOOP;
     }
-
    private:
     Status* status_;
     std::string_view expected_;
@@ -379,6 +441,23 @@ Status ShardDBM::GetFilePath(std::string* path) {
   return Status(Status::SUCCESS);
 }
 
+Status ShardDBM::GetTimestamp(double* timestamp) {
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  Status status(Status::SUCCESS);
+  double oldest = DOUBLEINF;
+  for (auto& dbm : dbms_) {
+    double timestamp = 0;
+    status |= dbm->GetTimestamp(&timestamp);
+    if (status == Status::SUCCESS) {
+      oldest = std::min(oldest, timestamp);
+    }
+  }
+  *timestamp = oldest;
+  return status;
+}
+
 Status ShardDBM::Clear() {
   if (!open_) {
     return Status(Status::PRECONDITION_ERROR, "not opened database");
@@ -431,14 +510,14 @@ Status ShardDBM::SynchronizeAdvanced(
   return status;
 }
 
-Status ShardDBM::CopyFileData(const std::string& dest_path) {
+Status ShardDBM::CopyFileData(const std::string& dest_path, bool sync_hard) {
   if (!open_) {
     return Status(Status::PRECONDITION_ERROR, "not opened database");
   }
   for (int32_t i = 0; i < static_cast<int32_t>(dbms_.size()); i++) {
     const std::string shard_path = StrCat(dest_path, SPrintF(
         "-%05d-of-%05d", i, static_cast<int32_t>(dbms_.size())));
-    const Status status = dbms_[i]->CopyFileData(shard_path);
+    const Status status = dbms_[i]->CopyFileData(shard_path, sync_hard);
     if (status != Status::SUCCESS) {
       return status;
     }
@@ -518,6 +597,29 @@ std::unique_ptr<DBM::Iterator> ShardDBM::MakeIterator() {
 
 std::unique_ptr<DBM> ShardDBM::MakeDBM() const {
   return std::make_unique<ShardDBM>();
+}
+
+DBM::UpdateLogger* ShardDBM::GetUpdateLogger() const {
+  if (!open_) {
+    return nullptr;
+  }
+  return dbms_.front()->GetUpdateLogger();
+}
+
+void ShardDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  if (!open_) {
+    return;
+  }
+  ulog_second_.SetUpdateLogger(update_logger);
+  bool first = true;
+  for (const auto& dbm : dbms_) {
+    if (first) {
+      dbm->SetUpdateLogger(update_logger);
+      first = false;
+    } else {
+      dbm->SetUpdateLogger(&ulog_second_);
+    }
+  }
 }
 
 DBM* ShardDBM::GetInternalDBM() const {
@@ -778,24 +880,25 @@ Status ShardDBM::Iterator::Get(std::string* key, std::string* value) {
   return Status(Status::SUCCESS);
 }
 
-Status ShardDBM::Iterator::Set(std::string_view value) {
+Status ShardDBM::Iterator::Set(
+    std::string_view value, std::string* old_key, std::string* old_value) {
   if (heap_.empty()) {
     return Status(Status::NOT_FOUND_ERROR);
   }
   auto* slot = heap_.front();
-  const Status status = slot->iter->Set(value);
+  const Status status = slot->iter->Set(value, old_key, old_value);
   if (status == Status::SUCCESS) {
     slot->value = value;
   }
   return status;
 }
 
-Status ShardDBM::Iterator::Remove() {
+Status ShardDBM::Iterator::Remove(std::string* old_key, std::string* old_value) {
   if (heap_.empty()) {
     return Status(Status::NOT_FOUND_ERROR);
   }
   auto* slot = heap_.front();
-  const Status status = slot->iter->Remove();
+  const Status status = slot->iter->Remove(old_key, old_value);
   if (status == Status::SUCCESS) {
     std::pop_heap(heap_.begin(), heap_.end(), ShardSlotComparator(comp_, true));
     slot = heap_.back();

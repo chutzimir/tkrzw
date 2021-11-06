@@ -285,11 +285,15 @@ std::future<Status> AsyncDBM::CompareExchange(std::string_view key, std::string_
   task->dbm = dbm_;
   task->postproc = postproc_.get();
   task->key = key;
-  if (expected.data() != nullptr) {
+  if (expected.data() == DBM::ANY_DATA.data()) {
+    task->expected_view = DBM::ANY_DATA;
+  } else if (expected.data() != nullptr) {
     task->expected = expected;
     task->expected_view = task->expected;
   }
-  if (desired.data() != nullptr) {
+  if (desired.data() == DBM::ANY_DATA.data()) {
+    task->desired_view = DBM::ANY_DATA;
+  } else if (desired.data() != nullptr) {
     task->desired = desired;
     task->desired_view = task->desired;
   }
@@ -325,6 +329,8 @@ std::future<Status> AsyncDBM::CompareExchangeMulti(
     const std::string_view key = task->placeholders.back();
     if (record.second.data() == nullptr) {
       task->expected.emplace_back(std::make_pair(key, std::string_view()));
+    } else if (record.second.data() == DBM::ANY_DATA.data()) {
+      task->expected.emplace_back(std::make_pair(key, DBM::ANY_DATA));
     } else {
       task->placeholders.emplace_back(record.second);
       task->expected.emplace_back(std::make_pair(
@@ -376,6 +382,85 @@ std::future<std::pair<Status, int64_t>> AsyncDBM::Increment(
   return future;
 }
 
+std::future<Status> AsyncDBM::Rekey(
+    std::string_view old_key, std::string_view new_key, bool overwrite, bool copying) {
+  struct RekeyTask : public TaskQueue::Task {
+    DBM* dbm;
+    AsyncDBM::CommonPostprocessor* postproc;
+    std::string old_key;
+    std::string new_key;
+    bool overwrite;
+    bool copying;
+    std::promise<Status> promise;
+    void Do() override {
+      Status status = dbm->Rekey(old_key, new_key, overwrite, copying);
+      if (postproc != nullptr) {
+        postproc->Postprocess("Rekey", status);
+      }
+      promise.set_value(std::move(status));
+    }
+  };
+  auto task = std::make_unique<RekeyTask>();
+  task->dbm = dbm_;
+  task->postproc = postproc_.get();
+  task->new_key = new_key;
+  task->old_key = old_key;
+  task->overwrite = overwrite;
+  task->copying = copying;
+  auto future = task->promise.get_future();
+  queue_.Add(std::move(task));
+  return future;
+}
+
+std::future<std::pair<Status, std::pair<std::string, std::string>>> AsyncDBM::PopFirst() {
+  struct PopFirstTask : public TaskQueue::Task {
+    DBM* dbm;
+    AsyncDBM::CommonPostprocessor* postproc;
+    std::promise<std::pair<Status, std::pair<std::string, std::string>>> promise;
+    void Do() override {
+      std::string key, value;
+      Status status = dbm->PopFirst(&key, &value);
+      if (postproc != nullptr) {
+        postproc->Postprocess("PopFirst", status);
+      }
+      promise.set_value(std::make_pair(std::move(status), std::make_pair(
+          std::move(key), std::move(value))));
+    }
+  };
+  auto task = std::make_unique<PopFirstTask>();
+  task->dbm = dbm_;
+  task->postproc = postproc_.get();
+  auto future = task->promise.get_future();
+  queue_.Add(std::move(task));
+  return future;
+}
+
+std::future<Status> AsyncDBM::PushLast(std::string_view value, double wtime) {
+  struct PushLastTask : public TaskQueue::Task {
+    DBM* dbm;
+    AsyncDBM::CommonPostprocessor* postproc;
+    std::string value;
+    double wtime;
+    std::promise<Status> promise;
+    void Do() override {
+      std::string key;
+      Status status = dbm->PushLast(value, wtime, &key);
+      if (postproc != nullptr) {
+        postproc->Postprocess("PushLast", status);
+      }
+      promise.set_value(std::move(status));
+    }
+  };
+  auto task = std::make_unique<PushLastTask>();
+  task->dbm = dbm_;
+  task->postproc = postproc_.get();
+  task->value = value;
+  task->wtime = wtime;
+  auto future = task->promise.get_future();
+  queue_.Add(std::move(task));
+  return future;
+}
+
 std::future<Status> AsyncDBM::Clear() {
   struct ClearTask : public TaskQueue::Task {
     DBM* dbm;
@@ -407,9 +492,9 @@ std::future<Status> AsyncDBM::Rebuild(const std::map<std::string, std::string>& 
       Status status(Status::SUCCESS);
       ParamDBM* param_dbm = dynamic_cast<ParamDBM*>(dbm);
       if (param_dbm == nullptr) {
-        status = param_dbm->RebuildAdvanced(params);
-      } else {
         status = dbm->Rebuild();
+      } else {
+        status = param_dbm->RebuildAdvanced(params);
       }
       if (postproc != nullptr) {
         postproc->Postprocess("Rebuild", status);
@@ -439,9 +524,9 @@ std::future<Status> AsyncDBM::Synchronize(bool hard, std::unique_ptr<DBM::FilePr
       Status status(Status::SUCCESS);
       ParamDBM* param_dbm = dynamic_cast<ParamDBM*>(dbm);
       if (param_dbm == nullptr) {
-        status = param_dbm->SynchronizeAdvanced(hard, proc.get(), params);
-      } else {
         status = dbm->Synchronize(hard, proc.get());
+      } else {
+        status = param_dbm->SynchronizeAdvanced(hard, proc.get(), params);
       }
       if (postproc != nullptr) {
         postproc->Postprocess("Synchronize", status);
@@ -460,14 +545,15 @@ std::future<Status> AsyncDBM::Synchronize(bool hard, std::unique_ptr<DBM::FilePr
   return future;
 }
 
-std::future<Status> AsyncDBM::CopyFileData(const std::string& dest_path) {
+std::future<Status> AsyncDBM::CopyFileData(const std::string& dest_path, bool sync_hard) {
   struct CopyFileTask : public TaskQueue::Task {
     DBM* dbm;
     AsyncDBM::CommonPostprocessor* postproc;
     std::string dest_path;
+    bool sync_hard;
     std::promise<Status> promise;
     void Do() override {
-      Status status = dbm->CopyFileData(dest_path);
+      Status status = dbm->CopyFileData(dest_path, sync_hard);
       if (postproc != nullptr) {
         postproc->Postprocess("CopyFileData", status);
       }
@@ -478,6 +564,7 @@ std::future<Status> AsyncDBM::CopyFileData(const std::string& dest_path) {
   task->dbm = dbm_;
   task->postproc = postproc_.get();
   task->dest_path = dest_path;
+  task->sync_hard = sync_hard;
   auto future = task->promise.get_future();
   queue_.Add(std::move(task));
   return future;
@@ -588,6 +675,12 @@ StatusFuture::StatusFuture(std::future<std::pair<Status, std::string>>&& future)
     : future_(new std::future<std::pair<Status, std::string>>(std::move(future))),
       type_(typeid(std::pair<Status, std::string>)) {}
 
+StatusFuture::StatusFuture(std::future<std::pair<
+                           Status, std::pair<std::string, std::string>>>&& future)
+    : future_(new std::future<std::pair<Status, std::pair<std::string, std::string>>>(
+          std::move(future))),
+      type_(typeid(std::pair<Status, std::pair<std::string, std::string>>)) {}
+
 StatusFuture::StatusFuture(std::future<std::pair<Status, std::vector<std::string>>>&& future)
     : future_(new std::future<std::pair<Status, std::vector<std::string>>>(std::move(future))),
       type_(typeid(std::pair<Status, std::vector<std::string>>)) {}
@@ -612,6 +705,11 @@ StatusFuture::~StatusFuture() {
     delete future;
   } else if (type_ == typeid(std::pair<Status, std::string>)) {
     auto* future = reinterpret_cast<std::future<std::pair<Status, std::string>>*>(future_);
+    delete future;
+  } else if (type_ == typeid(std::pair<Status, std::pair<std::string, std::string>>)) {
+    auto* future =
+        reinterpret_cast<std::future<std::pair<Status, std::pair<std::string, std::string>>>*>(
+            future_);
     delete future;
   } else if (type_ == typeid(std::pair<Status, std::vector<std::string>>)) {
     auto* future =
@@ -641,6 +739,17 @@ bool StatusFuture::Wait(double timeout) {
     }
   } else if (type_ == typeid(std::pair<Status, std::string>)) {
     auto* future = reinterpret_cast<std::future<std::pair<Status, std::string>>*>(future_);
+    if (timeout < 0) {
+      future->wait();
+      done = true;
+    } else {
+      done = future->wait_for(std::chrono::microseconds(
+          static_cast<int64_t>(timeout * 1000000))) == std::future_status::ready;
+    }
+  } else if (type_ == typeid(std::pair<Status, std::pair<std::string, std::string>>)) {
+    auto* future =
+        reinterpret_cast<std::future<std::pair<Status, std::pair<std::string, std::string>>>*>(
+            future_);
     if (timeout < 0) {
       future->wait();
       done = true;
@@ -700,6 +809,18 @@ std::pair<Status, std::string> StatusFuture::GetString() {
     }
   }
   return std::make_pair(Status(Status::INVALID_ARGUMENT_ERROR), "");
+}
+
+std::pair<Status, std::pair<std::string, std::string>> StatusFuture::GetStringPair() {
+  if (type_ == typeid(std::pair<Status, std::pair<std::string, std::string>>)) {
+    auto* future =
+        reinterpret_cast<std::future<std::pair<Status, std::pair<std::string, std::string>>>*>(
+            future_);
+    if (future->valid()) {
+      return future->get();
+    }
+  }
+  return std::make_pair(Status(Status::INFEASIBLE_ERROR), std::pair<std::string, std::string>());
 }
 
 std::pair<Status, std::vector<std::string>> StatusFuture::GetStringVector() {

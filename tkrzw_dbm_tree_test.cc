@@ -20,6 +20,7 @@
 #include "tkrzw_dbm_tree.h"
 #include "tkrzw_dbm_tree_impl.h"
 #include "tkrzw_dbm_test_common.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_file_mmap.h"
 #include "tkrzw_file_pos.h"
@@ -51,6 +52,7 @@ class TreeDBMTest : public CommonDBMTest {
   void TreeDBMRecordMigrationTest(tkrzw::TreeDBM* dbm, tkrzw::File* file);
   void TreeDBMBackIteratorTest(tkrzw::TreeDBM* dbm);
   void TreeDBMIteratorBoundTest(tkrzw::TreeDBM* dbm);
+  void TreeDBMQueueTest(tkrzw::TreeDBM* dbm);
   void TreeDBMReorganizeTestOne(tkrzw::TreeDBM* dbm);
   void TreeDBMReorganizeTestAll(tkrzw::TreeDBM* dbm);
   void TreeDBMIteratorTest(tkrzw::TreeDBM* dbm);
@@ -64,6 +66,7 @@ class TreeDBMTest : public CommonDBMTest {
   void TreeDBMAutoRestoreTest(tkrzw::TreeDBM* dbm);
   void TreeDBMCorruptionTest(tkrzw::TreeDBM* dbm);
   void TreeDBMDirectIOTest(tkrzw::TreeDBM* dbm);
+  void TreeDBMUpdateLoggerTest(tkrzw::TreeDBM* dbm);
 };
 
 void TreeDBMTest::TreeDBMEmptyDatabaseTest(tkrzw::TreeDBM* dbm) {
@@ -74,7 +77,7 @@ void TreeDBMTest::TreeDBMEmptyDatabaseTest(tkrzw::TreeDBM* dbm) {
   EXPECT_TRUE(dbm->IsHealthy());
   EXPECT_FALSE(dbm->IsAutoRestored());
   EXPECT_GT(dbm->GetFileSizeSimple(), 0);
-  EXPECT_GT(dbm->GetModificationTime(), 0);
+  EXPECT_GT(dbm->GetTimestampSimple(), 0);
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->SetDatabaseType(123));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->SetOpaqueMetadata("0123456789"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
@@ -84,7 +87,7 @@ void TreeDBMTest::TreeDBMEmptyDatabaseTest(tkrzw::TreeDBM* dbm) {
   EXPECT_FALSE(dbm->IsAutoRestored());
   const int64_t file_size = dbm->GetFileSizeSimple();
   EXPECT_GT(file_size, 0);
-  EXPECT_GT(dbm->GetModificationTime(), 0);
+  EXPECT_GT(dbm->GetTimestampSimple(), 0);
   EXPECT_EQ(123, dbm->GetDatabaseType());
   EXPECT_EQ("0123456789", dbm->GetOpaqueMetadata().substr(0, 10));
   const auto& meta = dbm->Inspect();
@@ -437,6 +440,19 @@ void TreeDBMTest::TreeDBMIteratorBoundTest(tkrzw::TreeDBM* dbm) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
       file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
   IteratorBoundTest(dbm);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
+}
+
+void TreeDBMTest::TreeDBMQueueTest(tkrzw::TreeDBM* dbm) {
+  tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
+  const std::string file_path = tmp_dir.MakeUniquePath();
+  tkrzw::TreeDBM::TuningParameters tuning_params;
+  tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
+  tuning_params.max_page_size = 64;
+  tuning_params.max_branches = 4;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
+      file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
+  QueueTest(dbm);
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
 }
 
@@ -989,6 +1005,7 @@ void TreeDBMTest::TreeDBMRestoreTest(tkrzw::TreeDBM* dbm) {
     EXPECT_EQ(123, new_dbm.GetDatabaseType());
     EXPECT_EQ("0123456789", new_dbm.GetOpaqueMetadata().substr(0, 10));
     EXPECT_EQ(num_records, new_dbm.CountSimple());
+    EXPECT_EQ(tkrzw::Status::SUCCESS, new_dbm.ValidateHashBuckets());
     EXPECT_EQ(tkrzw::Status::SUCCESS, new_dbm.ValidateRecords(-1, -1));
     for (int32_t i = 0; i < 100; i++) {
       const std::string key = tkrzw::ToString(i * i);
@@ -1038,6 +1055,7 @@ void TreeDBMTest::TreeDBMRestoreTest(tkrzw::TreeDBM* dbm) {
     EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.Open(second_file_path, false));
     EXPECT_TRUE(second_dbm.IsHealthy());
     EXPECT_EQ(dbm->CountSimple(), second_dbm.CountSimple());
+    EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateHashBuckets());
     EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateRecords(-1, -1));
     int64_t count = 0;
     auto iter = second_dbm.MakeIterator();
@@ -1085,7 +1103,7 @@ void TreeDBMTest::TreeDBMAutoRestoreTest(tkrzw::TreeDBM* dbm) {
           file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
       EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
       EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("two", "second"));
-      tkrzw::File* file = const_cast<tkrzw::File*>(dbm->GetInternalFile());
+      tkrzw::File* file = dbm->GetInternalFile();
       EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
       EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Close());
       EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
@@ -1118,7 +1136,7 @@ void TreeDBMTest::TreeDBMAutoRestoreTest(tkrzw::TreeDBM* dbm) {
       EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
       EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
       EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("two", "second"));
-      file = const_cast<tkrzw::File*>(dbm->GetInternalFile());
+      file = dbm->GetInternalFile();
       EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
       EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Close());
       tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_SYNC;
@@ -1417,6 +1435,29 @@ void TreeDBMTest::TreeDBMDirectIOTest(tkrzw::TreeDBM* dbm) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
 }
 
+void TreeDBMTest::TreeDBMUpdateLoggerTest(tkrzw::TreeDBM* dbm) {
+  tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
+  const std::string file_path = tmp_dir.MakeUniquePath();
+  const std::vector<tkrzw::HashDBM::RecordCompressionMode> record_comp_modes =
+      {tkrzw::HashDBM::RECORD_COMP_NONE, tkrzw::HashDBM::RECORD_COMP_ZSTD};
+  for (const auto& record_comp_mode : record_comp_modes) {
+    if (!tkrzw::HashDBM::CheckRecordCompressionModeIsSupported(record_comp_mode)) {
+      continue;
+    }
+    tkrzw::TreeDBM::TuningParameters tuning_params;
+    tuning_params.update_mode = tkrzw::HashDBM::UPDATE_IN_PLACE;
+    tuning_params.record_comp_mode = record_comp_mode;
+    tuning_params.offset_width = 4;
+    tuning_params.align_pow = 0;
+    tuning_params.num_buckets = 10;
+    tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
+        file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
+    UpdateLoggerTest(dbm);
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
+  }
+}
+
 TEST_F(TreeDBMTest, EmptyDatabase) {
   tkrzw::TreeDBM dbm(std::make_unique<tkrzw::MemoryMapParallelFile>());
   TreeDBMEmptyDatabaseTest(&dbm);
@@ -1483,6 +1524,11 @@ TEST_F(TreeDBMTest, IteratorBound) {
   TreeDBMIteratorBoundTest(&dbm);
 }
 
+TEST_F(TreeDBMTest, Queue) {
+  tkrzw::TreeDBM dbm(std::make_unique<tkrzw::MemoryMapParallelFile>());
+  TreeDBMQueueTest(&dbm);
+}
+
 TEST_F(TreeDBMTest, Reorganize) {
   tkrzw::TreeDBM dbm(std::make_unique<tkrzw::MemoryMapParallelFile>());
   TreeDBMReorganizeTestAll(&dbm);
@@ -1534,6 +1580,11 @@ TEST_F(TreeDBMTest, DirectIO) {
       512, tkrzw::PositionalFile::ACCESS_DIRECT | tkrzw::PositionalFile::ACCESS_PADDING));
   tkrzw::TreeDBM dbm(std::move(file));
   TreeDBMDirectIOTest(&dbm);
+}
+
+TEST_F(TreeDBMTest, UpdateLogger) {
+  tkrzw::TreeDBM dbm(std::make_unique<tkrzw::MemoryMapParallelFile>());
+  TreeDBMUpdateLoggerTest(&dbm);
 }
 
 // END OF FILE

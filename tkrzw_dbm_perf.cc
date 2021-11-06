@@ -45,6 +45,7 @@ static void PrintUsageAndDie() {
     " std, mmap-para, mmap-atom, pos-para, pos-atom. (default: mmap-para)\n");
   P("  --no_wait : Fails if the file is locked by another process.\n");
   P("  --no_lock : Omits file locking.\n");
+  P("  --sync_hard : Synchronizes the file physically when closing.\n");
   P("  --alloc_init num : The initial allocation size. (default: %lld)\n",
     File::DEFAULT_ALLOC_INIT_SIZE);
   P("  --alloc_inc num : The allocation increment factor. (default: %.1f)\n",
@@ -54,6 +55,7 @@ static void PrintUsageAndDie() {
   P("  --sync_io : Enables the synchronous I/O option of the positional access file.\n");
   P("  --padding : Enables padding at the end of the file.\n");
   P("  --pagecache : Enables the mini page cache in the process.\n");
+  P("  --ulog str : Sets the prefix of update log files.\n");
   P("\n");
   P("Options for the sequence subcommand:\n");
   P("  --random_key : Uses random keys rather than sequential ones.\n");
@@ -98,7 +100,6 @@ static void PrintUsageAndDie() {
   P("  --fbp_cap num : Sets the capacity of the free block pool. (default: %d)\n",
     HashDBM::DEFAULT_FBP_CAPACITY);
   P("  --min_read_size num : Sets the minimum reading size to read a record. (default: -1)\n");
-  P("  --lock_mem_buckets : Locks the memory for the hash buckets.\n");
   P("  --cache_buckets : Caches the hash buckets on memory.\n");
   P("\n");
   P("Options for TreeDBM and FileIndex:\n");
@@ -115,7 +116,6 @@ static void PrintUsageAndDie() {
   P("  --fbp_cap num : Sets the capacity of the free block pool. (default: %d)\n",
     TreeDBM::DEFAULT_FBP_CAPACITY);
   P("  --min_read_size num : Sets the minimum reading size to read a record. (default: -1)\n");
-  P("  --lock_mem_buckets : Locks the memory for the hash buckets.\n");
   P("  --cache_buckets : Caches the hash buckets on memory.\n");
   P("  --max_page_size num : Sets the maximum size of a page. (default: %d)\n",
     TreeDBM::DEFAULT_MAX_PAGE_SIZE);
@@ -133,7 +133,7 @@ static void PrintUsageAndDie() {
     SkipDBM::DEFAULT_MAX_LEVEL);
   P("  --sort_mem_size num : Sets the memory size used for sorting. (default: %lld)\n",
     SkipDBM::DEFAULT_SORT_MEM_SIZE);
-  P("  --insert_in_order : Inserts records in ascending order order of the key.\n");
+  P("  --insert_in_order : Inserts records in ascending order of the key.\n");
   P("  --max_cached_records num : Sets the number of cached records (default: %d)\n",
     SkipDBM::DEFAULT_MAX_CACHED_RECORDS);
   P("  --reducer func : Sets the reducer: none, first, second, last, concat, total."
@@ -226,10 +226,10 @@ std::unique_ptr<DBM> MakeDBMOrDie(
 
 // Sets up a DBM object.
 bool SetUpDBM(DBM* dbm, bool writable, bool initialize, const std::string& file_path,
-              bool with_no_wait, bool with_no_lock,
+              bool with_no_wait, bool with_no_lock, bool with_sync_hard,
               bool is_append, int32_t record_crc, const std::string& record_comp,
               int32_t offset_width, int32_t align_pow, int64_t num_buckets,
-              int32_t fbp_cap, int32_t min_read_size, bool lock_mem_buckets, bool cache_buckets,
+              int32_t fbp_cap, int32_t min_read_size, bool cache_buckets,
               int32_t max_page_size, int32_t max_branches, int32_t max_cached_pages,
               int32_t step_unit, int32_t max_level, int64_t sort_mem_size,
               bool insert_in_order, int32_t max_cached_records,
@@ -244,6 +244,9 @@ bool SetUpDBM(DBM* dbm, bool writable, bool initialize, const std::string& file_
   }
   if (with_no_lock) {
     open_options |= File::OPEN_NO_LOCK;
+  }
+  if (with_sync_hard) {
+    open_options |= File::OPEN_SYNC_HARD;
   }
   const auto& dbm_type = dbm->GetType();
   if (dbm_type == typeid(HashDBM)) {
@@ -277,7 +280,6 @@ bool SetUpDBM(DBM* dbm, bool writable, bool initialize, const std::string& file_
     tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
     tuning_params.fbp_capacity = fbp_cap;
     tuning_params.min_read_size = min_read_size;
-    tuning_params.lock_mem_buckets = lock_mem_buckets;
     tuning_params.cache_buckets = cache_buckets;
     const Status status =
         hash_dbm->OpenAdvanced(file_path, writable, open_options, tuning_params);
@@ -317,7 +319,6 @@ bool SetUpDBM(DBM* dbm, bool writable, bool initialize, const std::string& file_
     tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
     tuning_params.fbp_capacity = fbp_cap;
     tuning_params.min_read_size = min_read_size;
-    tuning_params.lock_mem_buckets = lock_mem_buckets;
     tuning_params.cache_buckets = cache_buckets;
     tuning_params.max_page_size = max_page_size;
     tuning_params.max_branches = max_branches;
@@ -542,7 +543,12 @@ bool ValidateDBM(DBM* dbm) {
   const auto& dbm_type = dbm->GetType();
   if (dbm_type == typeid(HashDBM)) {
     HashDBM* hash_dbm = dynamic_cast<HashDBM*>(dbm);
-    const Status status = hash_dbm->ValidateRecords(-1, -1);
+    Status status = hash_dbm->ValidateHashBuckets();
+    if (status != Status::SUCCESS) {
+      EPrintL("ValidateHashBuckets failed: ", status);
+      has_error = true;
+    }
+    status = hash_dbm->ValidateRecords(-1, -1);
     if (status != Status::SUCCESS) {
       EPrintL("ValidateRecords failed: ", status);
       has_error = true;
@@ -550,7 +556,12 @@ bool ValidateDBM(DBM* dbm) {
   }
   if (dbm_type == typeid(TreeDBM)) {
     TreeDBM* tree_dbm = dynamic_cast<TreeDBM*>(dbm);
-    const Status status = tree_dbm->ValidateRecords(-1, -1);
+    Status status = tree_dbm->ValidateHashBuckets();
+    if (status != Status::SUCCESS) {
+      EPrintL("ValidateHashBuckets failed: ", status);
+      has_error = true;
+    }
+    status = tree_dbm->ValidateRecords(-1, -1);
     if (status != Status::SUCCESS) {
       EPrintL("ValidateRecords failed: ", status);
       has_error = true;
@@ -573,18 +584,19 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
     {"", 0}, {"--dbm", 1}, {"--iter", 1}, {"--size", 1}, {"--threads", 1},
     {"--random_seed", 1}, {"--verbose", 0},
     {"--random_key", 0}, {"--random_value", 0},
-    {"--set_only", 0}, {"--get_only", 0}, {"--remove_only", 0}, {"--validate", 0}, {"--copy", 1},
-    {"--path", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"--set_only", 0}, {"--get_only", 0}, {"--iter_only", 0}, {"--remove_only", 0},
+    {"--validate", 0}, {"--copy", 1},
+    {"--path", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
     {"--append", 0}, {"--record_crc", 1}, {"--record_comp", 1},
     {"--offset_width", 1}, {"--align_pow", 1}, {"--buckets", 1},
-    {"--fbp_cap", 1}, {"--min_read_size", 1}, {"--lock_mem_buckets", 0}, {"--cache_buckets", 0},
+    {"--fbp_cap", 1}, {"--min_read_size", 1}, {"--cache_buckets", 0},
     {"--max_page_size", 1}, {"--max_branches", 1}, {"--max_cached_pages", 1},
     {"--step_unit", 1}, {"--max_level", 1}, {"--sort_mem_size", 1}, {"--insert_in_order", 0},
     {"--max_cached_records", 1}, {"--reducer", 1},
-    {"--cap_rec_num", 1}, {"--cap_mem_size", 1}, {"--params", 1},
+    {"--cap_rec_num", 1}, {"--cap_mem_size", 1}, {"--params", 1}, {"--ulog", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -600,15 +612,17 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
   const bool is_verbose = CheckMap(cmd_args, "--verbose");
   const bool is_random_key = CheckMap(cmd_args, "--random_key");
   const bool is_random_value = CheckMap(cmd_args, "--random_value");
-  const bool is_get_only = CheckMap(cmd_args, "--get_only");
-  const bool is_set_only = CheckMap(cmd_args, "--set_only");
-  const bool is_remove_only = CheckMap(cmd_args, "--remove_only");
+  bool is_get_only = CheckMap(cmd_args, "--get_only");
+  bool is_iter_only = CheckMap(cmd_args, "--iter_only");
+  bool is_set_only = CheckMap(cmd_args, "--set_only");
+  bool is_remove_only = CheckMap(cmd_args, "--remove_only");
   const bool with_validate = CheckMap(cmd_args, "--validate");
   const std::string copy_path = GetStringArgument(cmd_args, "--copy", 0, "");
   const std::string file_path = GetStringArgument(cmd_args, "--path", 0, "");
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -624,7 +638,6 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
   const int64_t num_buckets = GetIntegerArgument(cmd_args, "--buckets", 0, -1);
   const int32_t fbp_cap = GetIntegerArgument(cmd_args, "--fbp_cap", 0, -1);
   const int32_t min_read_size = GetIntegerArgument(cmd_args, "--min_read_size", 0, -1);
-  const int32_t lock_mem_buckets = CheckMap(cmd_args, "--lock_mem_buckets") ? 1 : 0;
   const int32_t cache_buckets = CheckMap(cmd_args, "--cache_buckets") ? 1 : 0;
   const int32_t max_page_size = GetIntegerArgument(cmd_args, "--max_page_size", 0, -1);
   const int32_t max_branches = GetIntegerArgument(cmd_args, "--max_branches", 0, -1);
@@ -638,6 +651,7 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
   const int64_t cap_rec_num = GetIntegerArgument(cmd_args, "--cap_rec_num", 0, -1);
   const int64_t cap_mem_size = GetIntegerArgument(cmd_args, "--cap_mem_size", 0, -1);
   const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
+  const std::string ulog_prefix = GetStringArgument(cmd_args, "--ulog", 0, "");
   if (num_iterations < 1) {
     Die("Invalid number of iterations");
   }
@@ -647,11 +661,25 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
   if (num_threads < 1) {
     Die("Invalid number of threads");
   }
+  if (!is_set_only && !is_get_only && !is_iter_only && !is_remove_only) {
+    is_set_only = true;
+    is_get_only = true;
+    is_iter_only = true;
+    is_remove_only = true;
+  }
   const int64_t start_mem_rss = GetMemoryUsage();
   std::unique_ptr<DBM> dbm =
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache,
                    num_buckets, cap_rec_num, cap_mem_size);
+  std::unique_ptr<tkrzw::MessageQueue> mq;
+  std::unique_ptr<tkrzw::DBMUpdateLoggerMQ> ulog;
+  if (!ulog_prefix.empty()) {
+    mq = std::make_unique<tkrzw::MessageQueue>();
+    mq->Open(ulog_prefix, 1LL << 30).OrDie();
+    ulog = std::make_unique<tkrzw::DBMUpdateLoggerMQ>(mq.get(), 0, 0);
+    dbm->SetUpdateLogger(ulog.get());
+  }
   std::atomic_bool has_error(false);
   const int32_t dot_mod = std::max(num_iterations / 1000, 1);
   const int32_t fold_mod = std::max(num_iterations / 20, 1);
@@ -661,13 +689,20 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
     std::mt19937 misc_mt(mt_seed * 2 + id + 1);
     std::uniform_int_distribution<int32_t> key_num_dist(0, num_iterations * num_threads - 1);
     std::uniform_int_distribution<int32_t> value_size_dist(0, value_size);
-    char* value_buf = new char[value_size];
-    std::memset(value_buf, '0' + id % 10, value_size);
+    char key_buf[32];
+    constexpr uint32_t value_extra = 2039U;
+    char* value_buf = new char[value_size + value_extra];
+    for (int32_t i = 0; i < static_cast<int32_t>(value_size + value_extra); i++) {
+      value_buf[i] = 'a' + (id + i) % (i % 2 ? 26 : 9);
+    }
     bool midline = false;
     for (int32_t i = 0; !has_error && i < num_iterations; i++) {
       const int32_t key_num = is_random_key ? key_num_dist(key_mt) : i * num_threads + id;
-      const std::string& key = SPrintF("%08d", key_num);
-      std::string_view value(value_buf, is_random_value ? value_size_dist(misc_mt) : value_size);
+      const size_t key_size = std::sprintf(key_buf, "%08d", key_num);
+      const std::string_view key(key_buf, key_size);
+      const std::string_view value(
+          value_buf + static_cast<uint32_t>(i) * (i + 1U) % value_extra,
+          is_random_value ? value_size_dist(misc_mt) : value_size);
       const Status status = dbm->Set(key, value);
       if (status != Status::SUCCESS) {
         EPrintL("Set failed: ", status);
@@ -688,11 +723,10 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
     }
     delete[] value_buf;
   };
-  if (!is_get_only && !is_remove_only) {
-    if (!SetUpDBM(dbm.get(), true, true, file_path, with_no_wait, with_no_lock,
+  if (is_set_only) {
+    if (!SetUpDBM(dbm.get(), true, true, file_path, with_no_wait, with_no_lock, with_sync_hard,
                   is_append, record_crc, record_comp,
-                  offset_width, align_pow, num_buckets, fbp_cap, min_read_size,
-                  lock_mem_buckets, cache_buckets,
+                  offset_width, align_pow, num_buckets, fbp_cap, min_read_size, cache_buckets,
                   max_page_size, max_branches, max_cached_pages,
                   step_unit, max_level, sort_mem_size, insert_in_order, max_cached_records,
                   poly_params)) {
@@ -741,10 +775,12 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
     std::mt19937 key_mt(mt_seed + id);
     std::uniform_int_distribution<int32_t> key_num_dist(0, num_iterations * num_threads - 1);
     std::uniform_int_distribution<int32_t> value_size_dist(0, value_size);
+    char key_buf[32];
     bool midline = false;
     for (int32_t i = 0; !has_error && i < num_iterations; i++) {
       const int32_t key_num = is_random_key ? key_num_dist(key_mt) : i * num_threads + id;
-      const std::string& key = SPrintF("%08d", key_num);
+      const size_t key_size = std::sprintf(key_buf, "%08d", key_num);
+      const std::string_view key(key_buf, key_size);
       const Status status = dbm->Get(key);
       if (status != Status::SUCCESS &&
           !(is_random_key && random_seed < 0 && status == Status::NOT_FOUND_ERROR)) {
@@ -765,11 +801,10 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
       PrintF(" (%08d)\n", num_iterations);
     }
   };
-  if (!is_set_only && !is_remove_only) {
-    if (!SetUpDBM(dbm.get(), false, false, file_path, with_no_wait, with_no_lock,
+  if (is_get_only) {
+    if (!SetUpDBM(dbm.get(), false, false, file_path, with_no_wait, with_no_lock, with_sync_hard,
                   is_append, record_crc, record_comp,
-                  offset_width, align_pow, num_buckets, fbp_cap, min_read_size,
-                  lock_mem_buckets, cache_buckets,
+                  offset_width, align_pow, num_buckets, fbp_cap, min_read_size, cache_buckets,
                   max_page_size, max_branches, max_cached_pages,
                   step_unit, max_level, sort_mem_size, insert_in_order, max_cached_records,
                   poly_params)) {
@@ -797,15 +832,91 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
     }
     PrintL();
   }
+  auto iterating_task = [&](int32_t id) {
+    const uint32_t mt_seed = random_seed >= 0 ? random_seed : std::random_device()();
+    std::mt19937 key_mt(mt_seed + id);
+    std::uniform_int_distribution<int32_t> key_num_dist(0, num_iterations * num_threads - 1);
+    std::uniform_int_distribution<int32_t> value_size_dist(0, value_size);
+    char key_buf[32];
+    bool midline = false;
+    std::unique_ptr<tkrzw::DBM::Iterator> iter;
+    for (int32_t i = 0; !has_error && i < num_iterations; i++) {
+      if (i % 100 == 0) {
+        iter = dbm->MakeIterator();
+      }
+      const int32_t key_num = is_random_key ? key_num_dist(key_mt) : i * num_threads + id;
+      const size_t key_size = std::sprintf(key_buf, "%08d", key_num);
+      const std::string_view key(key_buf, key_size);
+      Status status = iter->Jump(key);
+      if (status != Status::SUCCESS &&
+          !(is_random_key && random_seed < 0 && status == Status::NOT_FOUND_ERROR)) {
+        EPrintL("Jump failed: ", status);
+        has_error = true;
+        break;
+      }
+      std::string rec_key, rec_value;
+      status = iter->Get(&rec_key, &rec_value);
+      if (status != Status::SUCCESS &&
+          !(is_random_key && random_seed < 0 && status == Status::NOT_FOUND_ERROR)) {
+        EPrintL("Get failed: ", status);
+        has_error = true;
+        break;
+      }
+      if (id == 0 && (i + 1) % dot_mod == 0) {
+        PutChar('.');
+        midline = true;
+        if ((i + 1) % fold_mod == 0) {
+          PrintF(" (%08d)\n", i + 1);
+          midline = false;
+        }
+      }
+    }
+    if (midline) {
+      PrintF(" (%08d)\n", num_iterations);
+    }
+  };
+  if (is_iter_only) {
+    if (!SetUpDBM(dbm.get(), false, false, file_path, with_no_wait, with_no_lock, with_sync_hard,
+                  is_append, record_crc, record_comp,
+                  offset_width, align_pow, num_buckets, fbp_cap, min_read_size, cache_buckets,
+                  max_page_size, max_branches, max_cached_pages,
+                  step_unit, max_level, sort_mem_size, insert_in_order, max_cached_records,
+                  poly_params)) {
+      has_error = true;
+    }
+    PrintF("Iterating: impl=%s num_iterations=%d value_size=%d num_threads=%d\n",
+           dbm_impl.c_str(), num_iterations, value_size, num_threads);
+    const double start_time = GetWallTime();
+    std::vector<std::thread> threads;
+    for (int32_t i = 0; i < num_threads; i++) {
+      threads.emplace_back(std::thread(iterating_task, i));
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    const double end_time = GetWallTime();
+    const double elapsed_time = end_time - start_time;
+    const int64_t num_records = dbm->CountSimple();
+    const int64_t mem_usage = GetMemoryUsage() - start_mem_rss;
+    PrintF("Iterating done: elapsed_time=%.6f num_records=%lld qps=%.0f mem=%lld\n",
+           elapsed_time, num_records, num_iterations * num_threads / elapsed_time,
+           mem_usage);
+    if (!TearDownDBM(dbm.get(), file_path, is_verbose)) {
+      has_error = true;
+    }
+    PrintL();
+  }
   auto removing_task = [&](int32_t id) {
     const uint32_t mt_seed = random_seed >= 0 ? random_seed : std::random_device()();
     std::mt19937 key_mt(mt_seed + id);
     std::uniform_int_distribution<int32_t> key_num_dist(0, num_iterations * num_threads - 1);
     std::uniform_int_distribution<int32_t> value_size_dist(0, value_size);
+    char key_buf[32];
     bool midline = false;
     for (int32_t i = 0; !has_error && i < num_iterations; i++) {
       const int32_t key_num = is_random_key ? key_num_dist(key_mt) : i * num_threads + id;
-      const std::string& key = SPrintF("%08d", key_num);
+      const size_t key_size = std::sprintf(key_buf, "%08d", key_num);
+      const std::string_view key(key_buf, key_size);
       const Status status = dbm->Remove(key);
       if (status != Status::SUCCESS && status != Status::NOT_FOUND_ERROR) {
         EPrintL("Remove failed: ", status);
@@ -825,11 +936,10 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
       PrintF(" (%08d)\n", num_iterations);
     }
   };
-  if (!is_set_only && !is_get_only) {
-    if (!SetUpDBM(dbm.get(), true, false, file_path, with_no_wait, with_no_lock,
+  if (is_remove_only) {
+    if (!SetUpDBM(dbm.get(), true, false, file_path, with_no_wait, with_no_lock, with_sync_hard,
                   is_append, record_crc, record_comp,
-                  offset_width, align_pow, num_buckets, fbp_cap, min_read_size,
-                  lock_mem_buckets, cache_buckets,
+                  offset_width, align_pow, num_buckets, fbp_cap, min_read_size, cache_buckets,
                   max_page_size, max_branches, max_cached_pages,
                   step_unit, max_level, sort_mem_size, insert_in_order, max_cached_records,
                   poly_params)) {
@@ -873,6 +983,13 @@ static int32_t ProcessSequence(int32_t argc, const char** args) {
     }
     PrintL();
   }
+  if (mq != nullptr) {
+    const Status status = mq->Close();
+    if (status != Status::SUCCESS) {
+      EPrintL("MessageQueue::Close failed: ", status);
+      has_error = true;
+    }
+  }
   return has_error ? 1 : 0;
 }
 
@@ -883,17 +1000,17 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
     {"--random_seed", 1}, {"--verbose", 0},
     {"--random_key", 0}, {"--random_value", 0}, {"--keys", 1},
     {"--rebuild", 0}, {"--sleep", 1}, {"--validate", 0},
-    {"--path", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"--path", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
     {"--append", 0}, {"--record_crc", 1}, {"--record_comp", 1},
     {"--offset_width", 1}, {"--align_pow", 1}, {"--buckets", 1},
-    {"--fbp_cap", 1}, {"--min_read_size", 1}, {"--lock_mem_buckets", 0}, {"--cache_buckets", 0},
+    {"--fbp_cap", 1}, {"--min_read_size", 1}, {"--cache_buckets", 0},
     {"--max_page_size", 1}, {"--max_branches", 1}, {"--max_cached_pages", 1},
     {"--step_unit", 1}, {"--max_level", 1}, {"--sort_mem_size", 1}, {"--insert_in_order", 0},
     {"--max_cached_records", 1}, {"--reducer", 1},
-    {"--cap_rec_num", 1}, {"--cap_mem_size", 1}, {"--params", 1},
+    {"--cap_rec_num", 1}, {"--cap_mem_size", 1}, {"--params", 1}, {"--ulog", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -917,6 +1034,7 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -932,7 +1050,6 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
   const int64_t num_buckets = GetIntegerArgument(cmd_args, "--buckets", 0, -1);
   const int32_t fbp_cap = GetIntegerArgument(cmd_args, "--fbp_cap", 0, -1);
   const int32_t min_read_size = GetIntegerArgument(cmd_args, "--min_read_size", 0, -1);
-  const int32_t lock_mem_buckets = CheckMap(cmd_args, "--lock_mem_buckets") ? 1 : 0;
   const int32_t cache_buckets = CheckMap(cmd_args, "--cache_buckets") ? 1 : 0;
   const int32_t max_page_size = GetIntegerArgument(cmd_args, "--max_page_size", 0, -1);
   const int32_t max_branches = GetIntegerArgument(cmd_args, "--max_branches", 0, -1);
@@ -946,6 +1063,7 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
   const int64_t cap_rec_num = GetIntegerArgument(cmd_args, "--cap_rec_num", 0, -1);
   const int64_t cap_mem_size = GetIntegerArgument(cmd_args, "--cap_mem_size", 0, -1);
   const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
+  const std::string ulog_prefix = GetStringArgument(cmd_args, "--ulog", 0, "");
   if (num_iterations < 1) {
     Die("Invalid number of iterations");
   }
@@ -960,6 +1078,14 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache,
                    num_buckets, cap_rec_num, cap_mem_size);
+  std::unique_ptr<tkrzw::MessageQueue> mq;
+  std::unique_ptr<tkrzw::DBMUpdateLoggerMQ> ulog;
+  if (!ulog_prefix.empty()) {
+    mq = std::make_unique<tkrzw::MessageQueue>();
+    mq->Open(ulog_prefix, 1LL << 30).OrDie();
+    ulog = std::make_unique<tkrzw::DBMUpdateLoggerMQ>(mq.get(), 0, 0);
+    dbm->SetUpdateLogger(ulog.get());
+  }
   std::atomic_bool has_error(false);
   const int32_t dot_mod = std::max(num_iterations / 1000, 1);
   const int32_t fold_mod = std::max(num_iterations / 20, 1);
@@ -999,6 +1125,25 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
         }
       }
       if (op_dist(mt) % 5 == 0) {
+        std::string_view expected;
+        switch (op_dist(mt) % 3) {
+          case 0: expected = ""; break;
+          case 1: expected = tkrzw::DBM::ANY_DATA; break;
+        }
+        std::string_view desired;
+        switch (op_dist(mt) % 3) {
+          case 0: desired = ""; break;
+          case 1: desired = tkrzw::DBM::ANY_DATA; break;
+        }
+        std::string actual;
+        bool found = false;
+        const Status status = dbm->CompareExchange(key, expected, desired, &actual, &found);
+        if (status != Status::SUCCESS && status != Status::INFEASIBLE_ERROR) {
+          EPrintL("CompareExchange failed: ", status);
+          has_error = true;
+          break;
+        }
+      } else if (op_dist(mt) % 5 == 0) {
         const Status status = dbm->Remove(key);
         if (status != Status::SUCCESS && status != Status::NOT_FOUND_ERROR) {
           EPrintL("Set failed: ", status);
@@ -1021,7 +1166,7 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
         }
       }
       if (time_sleep > 0) {
-        tkrzw::Sleep(time_sleep);
+        tkrzw::SleepThread(time_sleep);
       }
       if (id == 0 && (i + 1) % dot_mod == 0) {
         PutChar('.');
@@ -1037,10 +1182,9 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
     }
     delete[] value_buf;
   };
-  if (!SetUpDBM(dbm.get(), true, true, file_path, with_no_wait, with_no_lock,
+  if (!SetUpDBM(dbm.get(), true, true, file_path, with_no_wait, with_no_lock, with_sync_hard,
                 is_append, record_crc, record_comp,
-                offset_width, align_pow, num_buckets, fbp_cap, min_read_size,
-                lock_mem_buckets, cache_buckets,
+                offset_width, align_pow, num_buckets, fbp_cap, min_read_size, cache_buckets,
                 max_page_size, max_branches, max_cached_pages,
                 step_unit, max_level, sort_mem_size, insert_in_order, max_cached_records,
                 poly_params)) {
@@ -1082,6 +1226,13 @@ static int32_t ProcessParallel(int32_t argc, const char** args) {
   if (!TearDownDBM(dbm.get(), file_path, is_verbose)) {
     has_error = true;
   }
+  if (mq != nullptr) {
+    const Status status = mq->Close();
+    if (status != Status::SUCCESS) {
+      EPrintL("MessageQueue::Close failed: ", status);
+      has_error = true;
+    }
+  }
   PrintL();
   return has_error ? 1 : 0;
 }
@@ -1092,17 +1243,17 @@ static int32_t ProcessWicked(int32_t argc, const char** args) {
     {"", 0}, {"--dbm", 1}, {"--iter", 1}, {"--size", 1}, {"--threads", 1},
     {"--random_seed", 1}, {"--verbose", 0},
     {"--iterator", 0}, {"--sync", 0}, {"--clear", 0}, {"--rebuild", 0}, {"--validate", 0},
-    {"--path", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"--path", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
     {"--append", 0}, {"--record_crc", 1}, {"--record_comp", 1},
     {"--offset_width", 1}, {"--align_pow", 1}, {"--buckets", 1},
-    {"--fbp_cap", 1}, {"--min_read_size", 1}, {"--lock_mem_buckets", 0}, {"--cache_buckets", 0},
+    {"--fbp_cap", 1}, {"--min_read_size", 1}, {"--cache_buckets", 0},
     {"--max_page_size", 1}, {"--max_branches", 1}, {"--max_cached_pages", 1},
     {"--step_unit", 1}, {"--max_level", 1}, {"--sort_mem_size", 1}, {"--insert_in_order", 0},
     {"--max_cached_records", 1}, {"--reducer", 1},
-    {"--cap_rec_num", 1}, {"--cap_mem_size", 1}, {"--params", 1},
+    {"--cap_rec_num", 1}, {"--cap_mem_size", 1}, {"--params", 1}, {"--ulog", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -1125,6 +1276,7 @@ static int32_t ProcessWicked(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -1140,7 +1292,6 @@ static int32_t ProcessWicked(int32_t argc, const char** args) {
   const int64_t num_buckets = GetIntegerArgument(cmd_args, "--buckets", 0, -1);
   const int32_t fbp_cap = GetIntegerArgument(cmd_args, "--fbp_cap", 0, -1);
   const int32_t min_read_size = GetIntegerArgument(cmd_args, "--min_read_size", 0, -1);
-  const int32_t lock_mem_buckets = CheckMap(cmd_args, "--lock_mem_buckets") ? 1 : 0;
   const int32_t cache_buckets = CheckMap(cmd_args, "--cache_buckets") ? 1 : 0;
   const int32_t max_page_size = GetIntegerArgument(cmd_args, "--max_page_size", 0, -1);
   const int32_t max_branches = GetIntegerArgument(cmd_args, "--max_branches", 0, -1);
@@ -1154,6 +1305,7 @@ static int32_t ProcessWicked(int32_t argc, const char** args) {
   const int64_t cap_rec_num = GetIntegerArgument(cmd_args, "--cap_rec_num", 0, -1);
   const int64_t cap_mem_size = GetIntegerArgument(cmd_args, "--cap_mem_size", 0, -1);
   const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
+  const std::string ulog_prefix = GetStringArgument(cmd_args, "--ulog", 0, "");
   if (num_iterations < 1) {
     Die("Invalid number of iterations");
   }
@@ -1168,6 +1320,14 @@ static int32_t ProcessWicked(int32_t argc, const char** args) {
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache,
                    num_buckets, cap_rec_num, cap_mem_size);
+  std::unique_ptr<tkrzw::MessageQueue> mq;
+  std::unique_ptr<tkrzw::DBMUpdateLoggerMQ> ulog;
+  if (!ulog_prefix.empty()) {
+    mq = std::make_unique<tkrzw::MessageQueue>();
+    mq->Open(ulog_prefix, 1LL << 30).OrDie();
+    ulog = std::make_unique<tkrzw::DBMUpdateLoggerMQ>(mq.get(), 0, 0);
+    dbm->SetUpdateLogger(ulog.get());
+  }
   std::atomic_bool has_error(false);
   const int32_t dot_mod = std::max(num_iterations / 1000, 1);
   const int32_t fold_mod = std::max(num_iterations / 20, 1);
@@ -1343,10 +1503,9 @@ static int32_t ProcessWicked(int32_t argc, const char** args) {
     }
     delete[] value_buf;
   };
-  if (!SetUpDBM(dbm.get(), true, true, file_path, with_no_wait, with_no_lock,
+  if (!SetUpDBM(dbm.get(), true, true, file_path, with_no_wait, with_no_lock, with_sync_hard,
                 is_append, record_crc, record_comp,
-                offset_width, align_pow, num_buckets, fbp_cap, min_read_size,
-                lock_mem_buckets, cache_buckets,
+                offset_width, align_pow, num_buckets, fbp_cap, min_read_size, cache_buckets,
                 max_page_size, max_branches, max_cached_pages,
                 step_unit, max_level, sort_mem_size, insert_in_order, max_cached_records,
                 poly_params)) {
@@ -1373,7 +1532,7 @@ static int32_t ProcessWicked(int32_t argc, const char** args) {
     Print("Validating records: ... ");
     const double valid_start_time = GetWallTime();
     if (!ValidateDBM(dbm.get())) {
-        has_error = true;
+      has_error = true;
     }
     const double valid_end_time = GetWallTime();
     PrintF("done (elapsed=%.6f)\n", valid_end_time - valid_start_time);
@@ -1388,6 +1547,13 @@ static int32_t ProcessWicked(int32_t argc, const char** args) {
   if (!TearDownDBM(dbm.get(), file_path, is_verbose)) {
     has_error = true;
   }
+  if (mq != nullptr) {
+    const Status status = mq->Close();
+    if (status != Status::SUCCESS) {
+      EPrintL("MessageQueue::Close failed: ", status);
+      has_error = true;
+    }
+  }
   PrintL();
   return has_error ? 1 : 0;
 }
@@ -1400,7 +1566,7 @@ static int32_t ProcessIndex(int32_t argc, const char** args) {
     {"--path", 1},
     {"--append", 0}, {"--record_crc", 1}, {"--record_comp", 1},
     {"--offset_width", 1}, {"--align_pow", 1}, {"--buckets", 1},
-    {"--fbp_cap", 1}, {"--min_read_size", 1}, {"--lock_mem_buckets", 0}, {"--cache_buckets", 0},
+    {"--fbp_cap", 1}, {"--min_read_size", 1}, {"--cache_buckets", 0},
     {"--max_page_size", 1}, {"--max_branches", 1}, {"--max_cached_pages", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
@@ -1424,7 +1590,6 @@ static int32_t ProcessIndex(int32_t argc, const char** args) {
   const int64_t num_buckets = GetIntegerArgument(cmd_args, "--buckets", 0, -1);
   const int32_t fbp_cap = GetIntegerArgument(cmd_args, "--fbp_cap", 0, -1);
   const int32_t min_read_size = GetIntegerArgument(cmd_args, "--min_read_size", 0, -1);
-  const int32_t lock_mem_buckets = CheckMap(cmd_args, "--lock_mem_buckets") ? 1 : 0;
   const int32_t cache_buckets = CheckMap(cmd_args, "--cache_buckets") ? 1 : 0;
   const int32_t max_page_size = GetIntegerArgument(cmd_args, "--max_page_size", 0, -1);
   const int32_t max_branches = GetIntegerArgument(cmd_args, "--max_branches", 0, -1);
@@ -1477,7 +1642,6 @@ static int32_t ProcessIndex(int32_t argc, const char** args) {
     tuning_params.num_buckets = num_buckets;
     tuning_params.fbp_capacity = fbp_cap;
     tuning_params.min_read_size = min_read_size;
-    tuning_params.lock_mem_buckets = lock_mem_buckets;
     tuning_params.cache_buckets = cache_buckets;
     tuning_params.max_page_size = max_page_size;
     tuning_params.max_branches = max_branches;

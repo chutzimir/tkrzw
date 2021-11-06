@@ -20,6 +20,7 @@
 #include "tkrzw_dbm_hash.h"
 #include "tkrzw_dbm_hash_impl.h"
 #include "tkrzw_dbm_test_common.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_file_mmap.h"
 #include "tkrzw_file_pos.h"
@@ -62,6 +63,7 @@ class HashDBMTest : public CommonDBMTest {
   void HashDBMAutoRestoreTest(tkrzw::HashDBM* dbm);
   void HashDBMCorruptionTest(tkrzw::HashDBM* dbm);
   void HashDBMDirectIOTest(tkrzw::HashDBM* dbm);
+  void HashDBMUpdateLoggerTest(tkrzw::HashDBM* dbm);
 };
 
 void HashDBMTest::HashDBMEmptyDatabaseTest(tkrzw::HashDBM* dbm) {
@@ -72,7 +74,7 @@ void HashDBMTest::HashDBMEmptyDatabaseTest(tkrzw::HashDBM* dbm) {
   EXPECT_TRUE(dbm->IsHealthy());
   EXPECT_FALSE(dbm->IsAutoRestored());
   EXPECT_GT(dbm->GetFileSizeSimple(), 0);
-  EXPECT_GT(dbm->GetModificationTime(), 0);
+  EXPECT_GT(dbm->GetTimestampSimple(), 0);
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->SetDatabaseType(123));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->SetOpaqueMetadata("0123456789"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
@@ -82,7 +84,7 @@ void HashDBMTest::HashDBMEmptyDatabaseTest(tkrzw::HashDBM* dbm) {
   EXPECT_FALSE(dbm->IsAutoRestored());
   const int64_t file_size = dbm->GetFileSizeSimple();
   EXPECT_GT(file_size, 0);
-  EXPECT_GT(dbm->GetModificationTime(), 0);
+  EXPECT_GT(dbm->GetTimestampSimple(), 0);
   EXPECT_EQ(123, dbm->GetDatabaseType());
   EXPECT_EQ("0123456789", dbm->GetOpaqueMetadata().substr(0, 10));
   const auto& meta = dbm->Inspect();
@@ -174,7 +176,6 @@ void HashDBMTest::HashDBMLargeRecordTest(tkrzw::HashDBM* dbm) {
               tuning_params.align_pow = align_pow;
               tuning_params.num_buckets = num_buckets;
               tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-              tuning_params.lock_mem_buckets = 1;
               EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
                   file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
               LargeRecordTest(dbm);
@@ -216,7 +217,6 @@ void HashDBMTest::HashDBMBasicTest(tkrzw::HashDBM* dbm) {
               tuning_params.align_pow = align_pow;
               tuning_params.num_buckets = num_buckets;
               tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-              tuning_params.lock_mem_buckets = 1;
               EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
                   file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
               BasicTest(dbm);
@@ -258,7 +258,6 @@ void HashDBMTest::HashDBMSequenceTest(tkrzw::HashDBM* dbm) {
               tuning_params.align_pow = align_pow;
               tuning_params.num_buckets = num_buckets;
               tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-              tuning_params.lock_mem_buckets = 1;
               EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
                   file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
               SequenceTest(dbm);
@@ -300,7 +299,6 @@ void HashDBMTest::HashDBMAppendTest(tkrzw::HashDBM* dbm) {
               tuning_params.align_pow = align_pow;
               tuning_params.num_buckets = num_buckets;
               tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-              tuning_params.lock_mem_buckets = 1;
               EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
                   file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
               AppendTest(dbm);
@@ -465,7 +463,6 @@ void HashDBMTest::HashDBMRandomTestOne(tkrzw::HashDBM* dbm) {
               tuning_params.align_pow = align_pow;
               tuning_params.num_buckets = num_buckets;
               tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-              tuning_params.lock_mem_buckets = 1;
               EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
                   file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
               RandomTest(dbm, 1);
@@ -507,7 +504,6 @@ void HashDBMTest::HashDBMRandomTestThread(tkrzw::HashDBM* dbm) {
               tuning_params.align_pow = align_pow;
               tuning_params.num_buckets = num_buckets;
               tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-              tuning_params.lock_mem_buckets = 1;
               EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
                   file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
               RandomTestThread(dbm);
@@ -542,7 +538,6 @@ void HashDBMTest::HashDBMRecordMigrationTest(tkrzw::HashDBM* dbm, tkrzw::File* f
         tuning_params.record_comp_mode = record_comp_mode;
         tuning_params.num_buckets = 1000;
         tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-        tuning_params.lock_mem_buckets = 1;
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
             file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
         EXPECT_EQ(tkrzw::Status::SUCCESS, file->Open(flat_file_path, true));
@@ -567,7 +562,6 @@ void HashDBMTest::HashDBMOpenCloseTest(tkrzw::HashDBM* dbm) {
   tuning_params.align_pow = 0;
   tuning_params.num_buckets = num_keys;
   tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-  tuning_params.lock_mem_buckets = 1;
   std::mt19937 mt(1);
   std::uniform_int_distribution<int32_t> key_dist(1, num_keys);
   std::uniform_int_distribution<int32_t> value_len_dist(0, 8);
@@ -634,7 +628,6 @@ void HashDBMTest::HashDBMUpdateInPlaceTest(tkrzw::HashDBM* dbm) {
   tuning_params.num_buckets = 10;
   tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
   tuning_params.fbp_capacity = tkrzw::INT32MAX;
-  tuning_params.lock_mem_buckets = 1;
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
       file_path, true, tkrzw::File::OPEN_DEFAULT, tuning_params));
   EXPECT_TRUE(dbm->IsHealthy());
@@ -752,7 +745,6 @@ void HashDBMTest::HashDBMUpdateAppendingTest(tkrzw::HashDBM* dbm) {
   tuning_params.align_pow = 2;
   tuning_params.num_buckets = 10;
   tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-  tuning_params.lock_mem_buckets = 1;
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
       file_path, true, tkrzw::File::OPEN_DEFAULT, tuning_params));
   EXPECT_TRUE(dbm->IsHealthy());
@@ -1235,7 +1227,6 @@ void HashDBMTest::HashDBMRebuildStaticTestAll(tkrzw::HashDBM* dbm) {
               tuning_params.align_pow = align_pow;
               tuning_params.num_buckets = num_buckets;
               tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-              tuning_params.lock_mem_buckets = 1;
               HashDBMRebuildStaticTestOne(dbm, tuning_params);
             }
           }
@@ -1274,7 +1265,6 @@ void HashDBMTest::HashDBMRebuildRandomTest(tkrzw::HashDBM* dbm) {
               tuning_params.align_pow = align_pow;
               tuning_params.num_buckets = num_buckets;
               tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-              tuning_params.lock_mem_buckets = 1;
               EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
                   file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
               RebuildRandomTest(dbm);
@@ -1300,7 +1290,6 @@ void HashDBMTest::HashDBMRestoreTest(tkrzw::HashDBM* dbm) {
   tuning_params.align_pow = 0;
   tuning_params.num_buckets = 10;
   tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-  tuning_params.lock_mem_buckets = 1;
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
       first_file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
   EXPECT_TRUE(dbm->IsHealthy());
@@ -1316,12 +1305,14 @@ void HashDBMTest::HashDBMRestoreTest(tkrzw::HashDBM* dbm) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("x", "xxxx"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("y", "yyyy"));
   EXPECT_EQ(2, dbm->CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->ValidateHashBuckets());
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->ValidateRecords(-1, -1));
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.OpenAdvanced(
       second_file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ImportFromFileForward(
       first_file_path, false, -1, 0));
   EXPECT_EQ(1, second_dbm.CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateHashBuckets());
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateRecords(-1, -1));
   EXPECT_EQ("xxx", second_dbm.GetSimple("x"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.Close());
@@ -1337,6 +1328,7 @@ void HashDBMTest::HashDBMRestoreTest(tkrzw::HashDBM* dbm) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ImportFromFileBackward(
       first_file_path, false, -1, 0));
   EXPECT_EQ(2, second_dbm.CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateHashBuckets());
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateRecords(-1, -1));
   EXPECT_EQ("xx", second_dbm.GetSimple("x"));
   EXPECT_EQ("yy", second_dbm.GetSimple("y"));
@@ -1350,6 +1342,7 @@ void HashDBMTest::HashDBMRestoreTest(tkrzw::HashDBM* dbm) {
   EXPECT_EQ("0123456789", second_dbm.GetOpaqueMetadata().substr(0, 10));
   EXPECT_EQ(tkrzw::HashDBM::UPDATE_APPENDING, second_dbm.GetUpdateMode());
   EXPECT_EQ(3, second_dbm.CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateHashBuckets());
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateRecords(-1, -1));
   EXPECT_EQ("xx", second_dbm.GetSimple("x"));
   EXPECT_EQ("yy", second_dbm.GetSimple("y"));
@@ -1367,6 +1360,7 @@ void HashDBMTest::HashDBMRestoreTest(tkrzw::HashDBM* dbm) {
   EXPECT_EQ("0123456789", second_dbm.GetOpaqueMetadata().substr(0, 10));
   EXPECT_EQ(tkrzw::HashDBM::UPDATE_IN_PLACE, second_dbm.GetUpdateMode());
   EXPECT_EQ(3, second_dbm.CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateHashBuckets());
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateRecords(-1, -1));
   EXPECT_EQ("xx", second_dbm.GetSimple("x"));
   EXPECT_EQ("yy", second_dbm.GetSimple("y"));
@@ -1379,6 +1373,7 @@ void HashDBMTest::HashDBMRestoreTest(tkrzw::HashDBM* dbm) {
   EXPECT_EQ("0123456789", second_dbm.GetOpaqueMetadata().substr(0, 10));
   EXPECT_EQ(tkrzw::HashDBM::UPDATE_IN_PLACE, second_dbm.GetUpdateMode());
   EXPECT_EQ(3, second_dbm.CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateHashBuckets());
   EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateRecords(-1, -1));
   EXPECT_EQ("xx", second_dbm.GetSimple("x"));
   EXPECT_EQ("yy", second_dbm.GetSimple("y"));
@@ -1421,6 +1416,7 @@ void HashDBMTest::HashDBMRestoreTest(tkrzw::HashDBM* dbm) {
     EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.Open(second_file_path, false));
     EXPECT_TRUE(second_dbm.IsHealthy());
     EXPECT_EQ(dbm->CountSimple(), second_dbm.CountSimple());
+    EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateHashBuckets());
     EXPECT_EQ(tkrzw::Status::SUCCESS, second_dbm.ValidateRecords(-1, -1));
     int64_t count = 0;
     auto iter = second_dbm.MakeIterator();
@@ -1470,7 +1466,7 @@ void HashDBMTest::HashDBMAutoRestoreTest(tkrzw::HashDBM* dbm) {
             file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("two", "second"));
-        tkrzw::File* file = const_cast<tkrzw::File*>(dbm->GetInternalFile());
+        tkrzw::File* file = dbm->GetInternalFile();
         EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
         EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Close());
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
@@ -1486,7 +1482,8 @@ void HashDBMTest::HashDBMAutoRestoreTest(tkrzw::HashDBM* dbm) {
         EXPECT_EQ(0, dbm->CountSimple());
         EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Set("three", "third"));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
-        tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_DEFAULT;
+        tuning_params.restore_mode =
+            tkrzw::HashDBM::RESTORE_DEFAULT | tkrzw::HashDBM::RESTORE_WITH_HARDSYNC;
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
             file_path, true, tkrzw::File::OPEN_DEFAULT, tuning_params));
         EXPECT_TRUE(dbm->IsHealthy());
@@ -1503,10 +1500,11 @@ void HashDBMTest::HashDBMAutoRestoreTest(tkrzw::HashDBM* dbm) {
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("two", "second"));
-        file = const_cast<tkrzw::File*>(dbm->GetInternalFile());
+        file = dbm->GetInternalFile();
         EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
         EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Close());
-        tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_SYNC;
+        tuning_params.restore_mode =
+            tkrzw::HashDBM::RESTORE_SYNC | tkrzw::HashDBM::RESTORE_WITH_HARDSYNC;
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
             file_path, true, tkrzw::File::OPEN_DEFAULT, tuning_params));
         EXPECT_TRUE(dbm->IsHealthy());
@@ -1526,10 +1524,11 @@ void HashDBMTest::HashDBMAutoRestoreTest(tkrzw::HashDBM* dbm) {
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("two", "second"));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
-        file = const_cast<tkrzw::File*>(dbm->GetInternalFile());
+        file = dbm->GetInternalFile();
         EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
         EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Close());
-        tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_DEFAULT;
+        tuning_params.restore_mode =
+            tkrzw::HashDBM::RESTORE_DEFAULT | tkrzw::HashDBM::RESTORE_WITH_HARDSYNC;
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
             file_path, true, tkrzw::File::OPEN_DEFAULT, tuning_params));
         EXPECT_TRUE(dbm->IsHealthy());
@@ -1572,7 +1571,7 @@ void HashDBMTest::HashDBMAutoRestoreTest(tkrzw::HashDBM* dbm) {
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("two", "second"));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("three", "third"));
-        file = const_cast<tkrzw::File*>(dbm->GetInternalFile());
+        file = dbm->GetInternalFile();
         EXPECT_EQ(tkrzw::Status::SUCCESS, file->Expand(256 * 1024));
         EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
         EXPECT_EQ(tkrzw::Status::PRECONDITION_ERROR, dbm->Close());
@@ -1588,7 +1587,7 @@ void HashDBMTest::HashDBMAutoRestoreTest(tkrzw::HashDBM* dbm) {
         tuning_params.num_buckets = 1;
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
             file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
-        file = const_cast<tkrzw::File*>(dbm->GetInternalFile());
+        file = dbm->GetInternalFile();
         EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
         char bucket_buf[4];
         EXPECT_EQ(tkrzw::Status::SUCCESS, file->Read(128, bucket_buf, 4));
@@ -1864,6 +1863,29 @@ void HashDBMTest::HashDBMDirectIOTest(tkrzw::HashDBM* dbm) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
 }
 
+void HashDBMTest::HashDBMUpdateLoggerTest(tkrzw::HashDBM* dbm) {
+  tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
+  const std::string file_path = tmp_dir.MakeUniquePath();
+  const std::vector<tkrzw::HashDBM::RecordCompressionMode> record_comp_modes =
+      {tkrzw::HashDBM::RECORD_COMP_NONE, tkrzw::HashDBM::RECORD_COMP_ZSTD};
+  for (const auto& record_comp_mode : record_comp_modes) {
+    if (!tkrzw::HashDBM::CheckRecordCompressionModeIsSupported(record_comp_mode)) {
+      continue;
+    }
+    tkrzw::HashDBM::TuningParameters tuning_params;
+    tuning_params.update_mode = tkrzw::HashDBM::UPDATE_IN_PLACE;
+    tuning_params.record_comp_mode = record_comp_mode;
+    tuning_params.offset_width = 4;
+    tuning_params.align_pow = 0;
+    tuning_params.num_buckets = 10;
+    tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->OpenAdvanced(
+        file_path, true, tkrzw::File::OPEN_TRUNCATE, tuning_params));
+    UpdateLoggerTest(dbm);
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
+  }
+}
+
 TEST_F(HashDBMTest, EmptyDatabase) {
   tkrzw::HashDBM dbm(std::make_unique<tkrzw::MemoryMapParallelFile>());
   HashDBMEmptyDatabaseTest(&dbm);
@@ -1976,6 +1998,11 @@ TEST_F(HashDBMTest, DirectIO) {
       512, tkrzw::PositionalFile::ACCESS_DIRECT | tkrzw::PositionalFile::ACCESS_PADDING));
   tkrzw::HashDBM dbm(std::move(file));
   HashDBMDirectIOTest(&dbm);
+}
+
+TEST_F(HashDBMTest, UpdateLogger) {
+  tkrzw::HashDBM dbm(std::make_unique<tkrzw::MemoryMapParallelFile>());
+  HashDBMUpdateLoggerTest(&dbm);
 }
 
 // END OF FILE

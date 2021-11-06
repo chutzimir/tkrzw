@@ -149,12 +149,12 @@ TEST(LangCTest, Basic) {
   ASSERT_NE(nullptr, value_ptr);
   EXPECT_EQ(5, value_size);
   EXPECT_STREQ("first", value_ptr);
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
   value_ptr = tkrzw_dbm_get(dbm, "more", 4, &value_size);
   ASSERT_NE(nullptr, value_ptr);
   EXPECT_EQ(13, value_size);
   EXPECT_STREQ("hop:step:jump", value_ptr);
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
   value_ptr = tkrzw_dbm_set_and_get(dbm, "zero", -1, "nil", -1, false, NULL);
   EXPECT_EQ(nullptr, value_ptr);
   EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
@@ -162,13 +162,13 @@ TEST(LangCTest, Basic) {
   ASSERT_NE(nullptr, value_ptr);
   EXPECT_STREQ("nil", value_ptr);
   EXPECT_EQ(3, value_size);
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
   EXPECT_EQ(TKRZW_STATUS_DUPLICATION_ERROR, tkrzw_get_last_status_code());
   value_ptr = tkrzw_dbm_remove_and_get(dbm, "zero", -1, &value_size);
   ASSERT_NE(nullptr, value_ptr);
   EXPECT_STREQ("nil", value_ptr);
   EXPECT_EQ(3, value_size);
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
   EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
   value_ptr = tkrzw_dbm_remove_and_get(dbm, "zero", -1, NULL);
   ASSERT_EQ(nullptr, value_ptr);
@@ -211,10 +211,38 @@ TEST(LangCTest, Basic) {
   value_ptr = tkrzw_dbm_get(dbm, "color", -1, &value_size);
   ASSERT_NE(nullptr, value_ptr);
   EXPECT_STREQ("green", value_ptr);
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
   EXPECT_TRUE(tkrzw_dbm_compare_exchange(dbm, "color", -1, "green", -1, nullptr, 0));
   value_ptr = tkrzw_dbm_get(dbm, "color", -1, &value_size);
   EXPECT_EQ(nullptr, value_ptr);
+  EXPECT_FALSE(tkrzw_dbm_compare_exchange(dbm, "xyz", 3, TKRZW_ANY_DATA, 0, "abc", -1));
+  EXPECT_TRUE(tkrzw_dbm_compare_exchange(dbm, "xyz", 3, nullptr, 0, "abc", -1));
+  EXPECT_TRUE(tkrzw_dbm_compare_exchange(dbm, "xyz", 3, TKRZW_ANY_DATA, 0, "def", -1));
+  EXPECT_TRUE(tkrzw_dbm_compare_exchange(dbm, "xyz", 3, TKRZW_ANY_DATA, -1, TKRZW_ANY_DATA, -1));
+  value_ptr = tkrzw_dbm_get(dbm, "xyz", -1, &value_size);
+  ASSERT_NE(nullptr, value_ptr);
+  EXPECT_STREQ("def", value_ptr);
+  free(value_ptr);
+  EXPECT_TRUE(tkrzw_dbm_compare_exchange(dbm, "xyz", 3, TKRZW_ANY_DATA, 0, nullptr, 0));
+  value_ptr = tkrzw_dbm_get(dbm, "xyz", -1, &value_size);
+  EXPECT_EQ(nullptr, value_ptr);
+  int32_t actual_size = 0;
+  char* actual_ptr = tkrzw_dbm_compare_exchange_and_get(
+      dbm, "xyz", -1, nullptr, 0, "123", -1, &actual_size);
+  EXPECT_EQ(nullptr, actual_ptr);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  actual_ptr = tkrzw_dbm_compare_exchange_and_get(
+      dbm, "xyz", -1, "123", -1, TKRZW_ANY_DATA, 0, &actual_size);
+  EXPECT_STREQ("123", actual_ptr);
+  EXPECT_EQ(3, actual_size);
+  free(actual_ptr);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  actual_ptr = tkrzw_dbm_compare_exchange_and_get(
+      dbm, "xyz", -1, TKRZW_ANY_DATA, 0, nullptr, 0, &actual_size);
+  EXPECT_STREQ("123", actual_ptr);
+  EXPECT_EQ(3, actual_size);
+  free(actual_ptr);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
   TkrzwKeyValuePair expected[2];
   expected[0].key_ptr = "color1";
   expected[0].key_size = -1;
@@ -253,6 +281,26 @@ TEST(LangCTest, Basic) {
   desired[1].value_ptr = nullptr;
   desired[1].value_size = -1;
   EXPECT_TRUE(tkrzw_dbm_compare_exchange_multi(dbm, expected, 2, desired, 2));
+  expected[0].key_ptr = "xyz";
+  expected[0].key_size = -1;
+  expected[0].value_ptr = TKRZW_ANY_DATA;
+  expected[0].value_size = -1;
+  desired[0].key_ptr = "xyz";
+  desired[0].key_size = -1;
+  desired[0].value_ptr = "abc";
+  desired[0].value_size = -1;
+  EXPECT_FALSE(tkrzw_dbm_compare_exchange_multi(dbm, expected, 1, desired, 1));
+  expected[0].value_ptr = nullptr;
+  EXPECT_TRUE(tkrzw_dbm_compare_exchange_multi(dbm, expected, 1, desired, 1));
+  expected[0].value_ptr = TKRZW_ANY_DATA;
+  desired[0].value_ptr = "def";
+  EXPECT_TRUE(tkrzw_dbm_compare_exchange_multi(dbm, expected, 1, desired, 1));
+  value_ptr = tkrzw_dbm_get(dbm, "xyz", -1, &value_size);
+  ASSERT_NE(nullptr, value_ptr);
+  EXPECT_STREQ("def", value_ptr);
+  free(value_ptr);
+  desired[0].value_ptr = nullptr;
+  EXPECT_TRUE(tkrzw_dbm_compare_exchange_multi(dbm, expected, 1, desired, 1));
   EXPECT_EQ(4, tkrzw_dbm_count(dbm));
   EXPECT_EQ(-1, tkrzw_dbm_increment(dbm, "num", -1, TKRZW_INT64MIN, -1));
   EXPECT_EQ(4, tkrzw_dbm_increment(dbm, "num", -1, 1, 3));
@@ -263,14 +311,15 @@ TEST(LangCTest, Basic) {
   EXPECT_EQ(8, value_size);
   EXPECT_EQ(std::string_view("\x00\x00\x00\x00\x00\x00\x00\x06", 8),
             std::string_view(value_ptr, 8));
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
   EXPECT_TRUE(tkrzw_dbm_remove(dbm, "num", -1));
   EXPECT_EQ(4, tkrzw_dbm_count(dbm));
   EXPECT_GT(tkrzw_dbm_get_file_size(dbm), 0);
   char* path_ptr = tkrzw_dbm_get_file_path(dbm);
+  EXPECT_GT(tkrzw_dbm_get_timestamp(dbm), 0);
   ASSERT_NE(nullptr, path_ptr);
   EXPECT_EQ(file_path, path_ptr);
-  tkrzw::xfree(path_ptr);
+  free(path_ptr);
   for (int32_t i = 1; i <= 20; i++) {
     const std::string expr = tkrzw::ToString(i);
     EXPECT_TRUE(tkrzw_dbm_set(dbm, expr.data(), expr.size(), expr.data(), expr.size(), false));
@@ -281,7 +330,7 @@ TEST(LangCTest, Basic) {
   std::string path_str;
   EXPECT_TRUE(tkrzw_dbm_synchronize(dbm, false, file_proc_check, &path_str, ""));
   EXPECT_EQ(file_path, path_str);
-  EXPECT_TRUE(tkrzw_dbm_copy_file_data(dbm, copy_path.c_str()));
+  EXPECT_TRUE(tkrzw_dbm_copy_file_data(dbm, copy_path.c_str(), false));
   EXPECT_TRUE(tkrzw_dbm_clear(dbm));
   EXPECT_EQ(0, tkrzw_dbm_count(dbm));
   EXPECT_TRUE(tkrzw_dbm_close(dbm));
@@ -304,6 +353,14 @@ TEST(LangCTest, Basic) {
   EXPECT_STREQ("class", insp_elem->key_ptr);
   EXPECT_STREQ("HashDBM", insp_elem->value_ptr);
   tkrzw_free_str_map(insp_records, num_insp_records);
+  EXPECT_TRUE(tkrzw_dbm_set(dbm, "zero", 4, "foo", 3, false));
+  EXPECT_TRUE(tkrzw_dbm_rekey(dbm, "zero", 4, "one", 3, true, false));
+  EXPECT_FALSE(tkrzw_dbm_rekey(dbm, "zero", 4, "one", 3, true, false));
+  value_ptr = tkrzw_dbm_get(dbm, "one", 3, &value_size);
+  ASSERT_NE(nullptr, value_ptr);
+  EXPECT_EQ(3, value_size);
+  EXPECT_STREQ("foo", value_ptr);
+  free(value_ptr);
   TkrzwDBM* orig_dbm = tkrzw_dbm_open(file_path.c_str(), true, "no_create=true");
   ASSERT_NE(nullptr, orig_dbm);
   EXPECT_TRUE(tkrzw_dbm_is_healthy(orig_dbm));
@@ -358,7 +415,7 @@ TEST(LangCTest, Process) {
   ASSERT_NE(nullptr, value_ptr);
   EXPECT_EQ(1, value_size);
   EXPECT_STREQ("2", value_ptr);
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
   EXPECT_TRUE(tkrzw_dbm_process(dbm, "bar", -1, proc_get, &num_value, false));
   EXPECT_EQ("*", num_value);
   EXPECT_TRUE(tkrzw_dbm_process(dbm, "foo", -1, proc_get, &num_value, false));
@@ -382,12 +439,18 @@ TEST(LangCTest, Process) {
   ASSERT_NE(nullptr, value_ptr);
   EXPECT_EQ(1, value_size);
   EXPECT_STREQ("3", value_ptr);
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
   value_ptr = tkrzw_dbm_get(dbm, "num2", -1, &value_size);
   ASSERT_NE(nullptr, value_ptr);
   EXPECT_EQ(1, value_size);
   EXPECT_STREQ("2", value_ptr);
-  tkrzw::xfree(value_ptr);
+  free(value_ptr);
+  int32_t count = tkrzw_dbm_count(dbm);
+  while (tkrzw_dbm_process_first(dbm, proc_remove, nullptr, true)) {
+    count--;
+  }
+  EXPECT_EQ(0, count);
+  EXPECT_EQ(0, tkrzw_dbm_count(dbm));
   EXPECT_TRUE(tkrzw_dbm_close(dbm));
 }
 
@@ -397,7 +460,7 @@ TEST(LangCTest, Iterator) {
   TkrzwDBM* dbm = tkrzw_dbm_open(file_path.c_str(), true, "truncate=true,num_buckets=100");
   ASSERT_NE(nullptr, dbm);
   EXPECT_TRUE(tkrzw_dbm_is_ordered(dbm));
-  for (int i = 1; i <= 10; i++) {
+  for (int32_t i = 1; i <= 10; i++) {
     const std::string key = tkrzw::SPrintF("%04d", i);
     const std::string value = tkrzw::ToString(i * i);
     EXPECT_TRUE(tkrzw_dbm_set(dbm, key.c_str(), -1, value.c_str(), -1, false));
@@ -421,24 +484,24 @@ TEST(LangCTest, Iterator) {
     const std::string value = tkrzw::ToString(count * count);
     EXPECT_EQ(key, std::string_view(key_ptr, key_size));
     EXPECT_EQ(value, std::string_view(value_ptr, value_size));
-    tkrzw::xfree(value_ptr);
-    tkrzw::xfree(key_ptr);
+    free(value_ptr);
+    free(key_ptr);
     ASSERT_TRUE(tkrzw_dbm_iter_get(iter, &key_ptr, &key_size, nullptr, nullptr));
     EXPECT_EQ(key, std::string_view(key_ptr, key_size));
-    tkrzw::xfree(key_ptr);
+    free(key_ptr);
     ASSERT_TRUE(tkrzw_dbm_iter_get(iter, nullptr, nullptr, &value_ptr, &value_size));
     EXPECT_EQ(value, std::string_view(value_ptr, value_size));
-    tkrzw::xfree(value_ptr);
+    free(value_ptr);
     EXPECT_TRUE(tkrzw_dbm_iter_get(iter, nullptr, nullptr, nullptr, nullptr));
     key_ptr = tkrzw_dbm_iter_get_key(iter, &key_size);
     EXPECT_EQ(key, std::string_view(key_ptr, key_size));
-    tkrzw::xfree(key_ptr);
+    free(key_ptr);
     std::string num_value;
     EXPECT_TRUE(tkrzw_dbm_iter_process(iter, proc_increment, &num_value, true));
     const std::string inc_value = tkrzw::ToString(count * count + 1);
     value_ptr = tkrzw_dbm_iter_get_value(iter, &value_size);
     EXPECT_EQ(inc_value, std::string_view(value_ptr, value_size));
-    tkrzw::xfree(value_ptr);
+    free(value_ptr);
     EXPECT_TRUE(tkrzw_dbm_iter_next(iter));
   }
   TkrzwDBMIter* jump_iter = tkrzw_dbm_make_iterator(dbm);
@@ -457,8 +520,8 @@ TEST(LangCTest, Iterator) {
     const std::string value = tkrzw::ToString(count * count + 1);
     EXPECT_EQ(key, std::string_view(key_ptr, key_size));
     EXPECT_EQ(value, std::string_view(value_ptr, value_size));
-    tkrzw::xfree(value_ptr);
-    tkrzw::xfree(key_ptr);
+    free(value_ptr);
+    free(key_ptr);
     EXPECT_TRUE(tkrzw_dbm_iter_jump_lower(jump_iter, key.data(), key.size(), false));
     if (count > 1) {
       key_ptr = tkrzw_dbm_iter_get_key(jump_iter, &key_size);
@@ -499,13 +562,72 @@ TEST(LangCTest, Iterator) {
     const std::string value = tkrzw::ToString(count * count);
     EXPECT_EQ(key, std::string_view(key_ptr, key_size));
     EXPECT_EQ(value, std::string_view(value_ptr, value_size));
-    tkrzw::xfree(value_ptr);
-    tkrzw::xfree(key_ptr);
+    free(value_ptr);
+    free(key_ptr);
     count++;
     EXPECT_TRUE(tkrzw_dbm_iter_remove(iter));
   }
   EXPECT_EQ(11, count);
   EXPECT_EQ(0, tkrzw_dbm_count(dbm));
+  EXPECT_TRUE(tkrzw_dbm_set(dbm, "one", -1, "first", -1, false));
+  EXPECT_TRUE(tkrzw_dbm_set(dbm, "two", -1, "second", -1, false));
+  EXPECT_TRUE(tkrzw_dbm_set(dbm, "three", -1, "third", -1, false));
+  int32_t step_count = 0;
+  EXPECT_TRUE(tkrzw_dbm_iter_first(iter));
+  while (true) {
+    char* key_ptr = nullptr;
+    int32_t key_size = 0;
+    char* value_ptr = nullptr;
+    int32_t value_size = 0;
+    if (!tkrzw_dbm_iter_step(iter, &key_ptr, &key_size, &value_ptr, &value_size)) {
+      EXPECT_EQ(TKRZW_STATUS_NOT_FOUND_ERROR, tkrzw_get_last_status_code());
+      break;
+    }
+    EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+    free(value_ptr);
+    free(key_ptr);
+    step_count++;
+  }
+  EXPECT_EQ(tkrzw_dbm_count(dbm), step_count);
+  int32_t pop_count = 0;
+  while (true) {
+    char* key_ptr = nullptr;
+    int32_t key_size = 0;
+    char* value_ptr = nullptr;
+    int32_t value_size = 0;
+    if (!tkrzw_dbm_pop_first(dbm, &key_ptr, &key_size, &value_ptr, &value_size)) {
+      EXPECT_EQ(TKRZW_STATUS_NOT_FOUND_ERROR, tkrzw_get_last_status_code());
+      break;
+    }
+    EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+    free(value_ptr);
+    free(key_ptr);
+    pop_count++;
+  }
+  EXPECT_EQ(step_count, pop_count);
+  EXPECT_EQ(0, tkrzw_dbm_count(dbm));
+
+
+  EXPECT_TRUE(tkrzw_dbm_push_last(dbm, "foo", -1, 0));
+
+  char* key_ptr = nullptr;
+  int32_t key_size = 0;
+  char* value_ptr = nullptr;
+  int32_t value_size = 0;
+  EXPECT_TRUE(tkrzw_dbm_pop_first(dbm, &key_ptr, &key_size, &value_ptr, &value_size));
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+
+  EXPECT_EQ(std::string_view("\0\0\0\0\0\0\0\0", 8), std::string_view(key_ptr, key_size));
+
+
+  free(value_ptr);
+  free(key_ptr);
+
+
+
+
+
+
   tkrzw_dbm_iter_free(iter);
   EXPECT_TRUE(tkrzw_dbm_close(dbm));
 }
@@ -638,7 +760,7 @@ TEST(LangCTest, Sharding) {
     char* value_ptr = tkrzw_dbm_get(dbm, key.data(), key.size(), &value_size);
     ASSERT_NE(nullptr, value_ptr);
     EXPECT_EQ(key, std::string_view(value_ptr, value_size));
-    tkrzw::xfree(value_ptr);
+    free(value_ptr);
   }
   EXPECT_EQ(num_records, tkrzw_dbm_count(dbm));
   EXPECT_TRUE(tkrzw_dbm_close(dbm));
@@ -779,6 +901,26 @@ TEST(LangCTest, Async) {
   tkrzw_future_get(cas_future);
   EXPECT_EQ(TKRZW_STATUS_INFEASIBLE_ERROR, tkrzw_get_last_status_code());
   tkrzw_future_free(cas_future);
+  cas_future = tkrzw_async_dbm_compare_exchange(
+      async, "xyz", -1, TKRZW_ANY_DATA, 0, TKRZW_ANY_DATA, -1);
+  tkrzw_future_get(cas_future);
+  EXPECT_EQ(TKRZW_STATUS_INFEASIBLE_ERROR, tkrzw_get_last_status_code());
+  tkrzw_future_free(cas_future);
+  cas_future = tkrzw_async_dbm_compare_exchange(
+      async, "xyz", -1, nullptr, 0, "abc", -1);
+  tkrzw_future_get(cas_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  tkrzw_future_free(cas_future);
+  cas_future = tkrzw_async_dbm_compare_exchange(
+      async, "xyz", -1, TKRZW_ANY_DATA, 0, "def", -1);
+  tkrzw_future_get(cas_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  tkrzw_future_free(cas_future);
+  cas_future = tkrzw_async_dbm_compare_exchange(
+      async, "xyz", -1, TKRZW_ANY_DATA, 0, nullptr, 0);
+  tkrzw_future_get(cas_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  tkrzw_future_free(cas_future);
   TkrzwKeyValuePair expected[2];
   expected[0].key_ptr = "tako";
   expected[0].key_size = -1;
@@ -802,6 +944,54 @@ TEST(LangCTest, Async) {
   tkrzw_future_get(cas_future);
   EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
   tkrzw_future_free(cas_future);
+  expected[0].key_ptr = "xyz";
+  expected[0].key_size = -1;
+  expected[0].value_ptr = TKRZW_ANY_DATA;
+  expected[0].value_size = 0;
+  desired[0].key_ptr = "xyz";
+  desired[0].key_size = -1;
+  desired[0].value_ptr = TKRZW_ANY_DATA;
+  desired[0].value_size = 0;
+  cas_future = tkrzw_async_dbm_compare_exchange_multi(async, expected, 1, desired, 1);
+  tkrzw_future_get(cas_future);
+  EXPECT_EQ(TKRZW_STATUS_INFEASIBLE_ERROR, tkrzw_get_last_status_code());
+  tkrzw_future_free(cas_future);
+  expected[0].key_ptr = "xyz";
+  expected[0].key_size = -1;
+  expected[0].value_ptr = nullptr;
+  expected[0].value_size = 0;
+  desired[0].key_ptr = "xyz";
+  desired[0].key_size = -1;
+  desired[0].value_ptr = "abc";
+  desired[0].value_size = -1;
+  cas_future = tkrzw_async_dbm_compare_exchange_multi(async, expected, 1, desired, 1);
+  tkrzw_future_get(cas_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  tkrzw_future_free(cas_future);
+  expected[0].key_ptr = "xyz";
+  expected[0].key_size = -1;
+  expected[0].value_ptr = TKRZW_ANY_DATA;
+  expected[0].value_size = 0;
+  desired[0].key_ptr = "xyz";
+  desired[0].key_size = -1;
+  desired[0].value_ptr = "def";
+  desired[0].value_size = -1;
+  cas_future = tkrzw_async_dbm_compare_exchange_multi(async, expected, 1, desired, 1);
+  tkrzw_future_get(cas_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  tkrzw_future_free(cas_future);
+  expected[0].key_ptr = "xyz";
+  expected[0].key_size = -1;
+  expected[0].value_ptr = TKRZW_ANY_DATA;
+  expected[0].value_size = 0;
+  desired[0].key_ptr = "xyz";
+  desired[0].key_size = -1;
+  desired[0].value_ptr = nullptr;
+  desired[0].value_size = -1;
+  cas_future = tkrzw_async_dbm_compare_exchange_multi(async, expected, 1, desired, 1);
+  tkrzw_future_get(cas_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  tkrzw_future_free(cas_future);
   TkrzwFuture* search_future = tkrzw_async_dbm_search(async, "regex", "^(tako|uni)$", -1, 0);
   int32_t num_search_keys = 0;
   TkrzwStr* search_keys = tkrzw_future_get_str_array(search_future, &num_search_keys);
@@ -818,7 +1008,7 @@ TEST(LangCTest, Async) {
   EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
   tkrzw_future_free(sync_future);
   EXPECT_EQ(103, tkrzw_dbm_count(dbm));
-  TkrzwFuture* copy_future = tkrzw_async_dbm_copy_file_data(async, copy_path.c_str());
+  TkrzwFuture* copy_future = tkrzw_async_dbm_copy_file_data(async, copy_path.c_str(), false);
   tkrzw_future_get(copy_future);
   EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
   tkrzw_future_free(copy_future);
@@ -849,6 +1039,39 @@ TEST(LangCTest, Async) {
   EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
   tkrzw_future_free(impflat_future);
   EXPECT_EQ(103, tkrzw_dbm_count(dbm));
+  EXPECT_TRUE(tkrzw_dbm_clear(dbm));
+  EXPECT_TRUE(tkrzw_dbm_set(dbm, "abc", -1, "1234", -1, false));
+  TkrzwFuture* pop_future = tkrzw_async_dbm_pop_first(async);
+  TkrzwKeyValuePair* pop_rec = tkrzw_future_get_str_pair(pop_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  EXPECT_STREQ("abc", pop_rec->key_ptr);
+  EXPECT_EQ(3, pop_rec->key_size);
+  EXPECT_STREQ("1234", pop_rec->value_ptr);
+  EXPECT_EQ(4, pop_rec->value_size);
+  free(pop_rec);
+  tkrzw_future_free(pop_future);
+  pop_future = tkrzw_async_dbm_pop_first(async);
+  pop_rec = tkrzw_future_get_str_pair(pop_future);
+  EXPECT_EQ(TKRZW_STATUS_NOT_FOUND_ERROR, tkrzw_get_last_status_code());
+  EXPECT_STREQ("", pop_rec->key_ptr);
+  EXPECT_EQ(0, pop_rec->key_size);
+  EXPECT_STREQ("", pop_rec->value_ptr);
+  EXPECT_EQ(0, pop_rec->value_size);
+  free(pop_rec);
+  tkrzw_future_free(pop_future);
+  EXPECT_EQ(0, tkrzw_dbm_count(dbm));
+  TkrzwFuture* push_future = tkrzw_async_dbm_push_last(async, "foo", -1, 0);
+  tkrzw_future_get(push_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  tkrzw_future_free(push_future);
+  pop_future = tkrzw_async_dbm_pop_first(async);
+  pop_rec = tkrzw_future_get_str_pair(pop_future);
+  EXPECT_EQ(TKRZW_STATUS_SUCCESS, tkrzw_get_last_status_code());
+  EXPECT_EQ(std::string_view("\0\0\0\0\0\0\0\0", 8),
+            std::string_view(pop_rec->key_ptr, pop_rec->key_size));
+  EXPECT_STREQ("foo", pop_rec->value_ptr);
+  free(pop_rec);
+  tkrzw_future_free(pop_future);
   EXPECT_TRUE(tkrzw_file_close(copy_file));
   tkrzw_async_dbm_free(async);
   EXPECT_TRUE(tkrzw_dbm_close(dbm));

@@ -33,18 +33,9 @@ class MemoryMapFile : public File {
    * Destructor.
    */
   virtual ~MemoryMapFile() = default;
-
-  /**
-   * Locks the memory of the beginning region of the file, not to be swapped out.
-   * @param size The size of the beginning region to lock.
-   * @return The result status.
-   * @details This method must be called after the file is opened.
-   */
-  virtual Status LockMemory(size_t size) = 0;
 };
 
 class MemoryMapParallelFileImpl;
-class MemoryMapParallelFileZoneImpl;
 
 /**
  * File implementation by memory mapping and locking for parallel operations.
@@ -94,16 +85,21 @@ class MemoryMapParallelFile final : public MemoryMapFile {
    private:
     /**
      * Constructor.
-     * @param file_impl The file implementation object.
+     * @param file The file implementation object.
      * @param writable Whether the zone is writable.
      * @param off The offset of a region.
      * @param size The size of the data to be read.
      */
     explicit Zone(
-        MemoryMapParallelFileImpl* file_impl, bool writable,
+        MemoryMapParallelFileImpl* file, bool writable,
         int64_t off, size_t size, Status* status);
 
-    MemoryMapParallelFileZoneImpl* impl_;
+    /** The file object. */
+    MemoryMapParallelFileImpl* file_;
+    /** The offset of the region. */
+    int64_t off_;
+    /** The size of the region. */
+    size_t size_;
   };
 
   /**
@@ -114,7 +110,7 @@ class MemoryMapParallelFile final : public MemoryMapFile {
   /**
    * Destructor.
    */
-  virtual ~MemoryMapParallelFile();
+  ~MemoryMapParallelFile();
 
   /**
    * Copy and assignment are disabled.
@@ -211,7 +207,8 @@ class MemoryMapParallelFile final : public MemoryMapFile {
    * @param size The new size of the file.
    * @return The result status.
    * @details This doesn't modify the actual file but modifies the internal length parameter,
-   * which affects behavior of Close, Synchronize, Append, Expand, and GetSize.
+   * which affects behavior of Close, Synchronize, Append, Expand, and GetSize.  If the
+   * specified size is more than the actual file size, the operation fails.
    */
   Status TruncateFakely(int64_t size) override;
 
@@ -241,8 +238,9 @@ class MemoryMapParallelFile final : public MemoryMapFile {
    * @param init_size An initial size of allocation.
    * @param inc_factor A factor to increase the size of allocation.
    * @return The result status.
-   * @details By default, the initial size is 1MB and the increasing factor is 2.  This method
-   * must be called before the file is opened.
+   * @details By default, the initial size is 1MB and the increasing factor is 2.  Note that
+   * a memory map cannot be empty and its size must be aligned to the page size.  This adjustment
+   * is done implicitly.  This method must be called before the file is opened.
    */
   Status SetAllocationStrategy(int64_t init_size, double inc_factor) override;
 
@@ -252,14 +250,6 @@ class MemoryMapParallelFile final : public MemoryMapFile {
    * @return The result status.
    */
   Status CopyProperties(File* file) override;
-
-  /**
-   * Locks the memory of the beginning region of the file, not to be swapped out.
-   * @param size The size of the beginning region to lock.
-   * @return The result status.
-   * @details This method must be called after the file is opened.
-   */
-  Status LockMemory(size_t size) override;
 
   /**
    * Gets the path of the file.
@@ -281,6 +271,12 @@ class MemoryMapParallelFile final : public MemoryMapFile {
    * @details This should be called if the file is overwritten by external operations.
    */
   Status DisablePathOperations() override;
+
+  /**
+   * Checks whether the file is open.
+   * @return True if the file is open, or false if not.
+   */
+  bool IsOpen() const override;
 
   /**
    * Checks whether operations are done by memory mapping.
@@ -313,7 +309,6 @@ class MemoryMapParallelFile final : public MemoryMapFile {
 };
 
 class MemoryMapAtomicFileImpl;
-class MemoryMapAtomicFileZoneImpl;
 
 /**
  * File implementation by memory mapping and locking for atomic operations.
@@ -362,16 +357,23 @@ class MemoryMapAtomicFile final : public MemoryMapFile {
    private:
     /**
      * Constructor.
-     * @param file_impl The file implementation object.
+     * @param file The file implementation object.
      * @param writable Whether the zone is writable.
      * @param off The offset of a region.
      * @param size The size of the data to be read.
      */
     explicit Zone(
-        MemoryMapAtomicFileImpl* file_impl, bool writable,
+        MemoryMapAtomicFileImpl* file, bool writable,
         int64_t off, size_t size, Status* status);
 
-    MemoryMapAtomicFileZoneImpl* impl_;
+    /** The file object. */
+    MemoryMapAtomicFileImpl* file_;
+    /** The offset of the region. */
+    int64_t off_;
+    /** The size of the region. */
+    size_t size_;
+    /** Whether the zone is writable. */
+    bool writable_;
   };
 
   /**
@@ -382,7 +384,7 @@ class MemoryMapAtomicFile final : public MemoryMapFile {
   /**
    * Destructor.
    */
-  virtual ~MemoryMapAtomicFile();
+  ~MemoryMapAtomicFile();
 
   /**
    * Copy and assignment are disabled.
@@ -479,7 +481,8 @@ class MemoryMapAtomicFile final : public MemoryMapFile {
    * @param size The new size of the file.
    * @return The result status.
    * @details This doesn't modify the actual file but modifies the internal length parameter,
-   * which affects behavior of Close, Synchronize, Append, Expand, and GetSize.
+   * which affects behavior of Close, Synchronize, Append, Expand, and GetSize.  If the
+   * specified size is more than the actual file size, the operation fails.
    */
   Status TruncateFakely(int64_t size) override;
 
@@ -509,8 +512,9 @@ class MemoryMapAtomicFile final : public MemoryMapFile {
    * @param init_size An initial size of allocation.
    * @param inc_factor A factor to increase the size of allocation.
    * @return The result status.
-   * @details By default, the initial size is 1MB and the increasing factor is 2.  This method
-   * must be called before the file is opened.
+   * @details By default, the initial size is 1MB and the increasing factor is 2.  Note that
+   * a memory map cannot be empty and its size must be aligned to the page size.  This adjustment
+   * is done implicitly.  This method must be called before the file is opened.
    */
   Status SetAllocationStrategy(int64_t init_size, double inc_factor) override;
 
@@ -520,14 +524,6 @@ class MemoryMapAtomicFile final : public MemoryMapFile {
    * @return The result status.
    */
   Status CopyProperties(File* file) override;
-
-  /**
-   * Locks the memory of the beginning region of the file, not to be swapped out.
-   * @param size The size of the beginning region to lock.
-   * @return The result status.
-   * @details This method must be called after the file is opened.
-   */
-  Status LockMemory(size_t size) override;
 
   /**
    * Gets the path of the file.
@@ -549,6 +545,12 @@ class MemoryMapAtomicFile final : public MemoryMapFile {
    * @details This should be called if the file is overwritten by external operations.
    */
   Status DisablePathOperations() override;
+
+  /**
+   * Checks whether the file is open.
+   * @return True if the file is open, or false if not.
+   */
+  bool IsOpen() const override;
 
   /**
    * Checks whether operations are done by memory mapping.

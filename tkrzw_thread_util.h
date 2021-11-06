@@ -29,20 +29,15 @@
 #include <cinttypes>
 
 #include "tkrzw_lib_common.h"
+#include "tkrzw_time_util.h"
 
 namespace tkrzw {
-
-/**
- * Gets the number of seconds since the UNIX epoch.
- * @return The number of seconds since the UNIX epoch with microsecond precision.
- */
-double GetWallTime();
 
 /**
  * Sleeps the current thread.
  * @param sec The duration in seconds to sleep for.
  */
-void Sleep(double sec);
+void SleepThread(double sec);
 
 /**
  * Spin lock mutex.
@@ -810,14 +805,279 @@ class TaskQueue final {
   std::condition_variable cond_;
 };
 
-inline double GetWallTime() {
-  const auto epoch = std::chrono::time_point<std::chrono::system_clock>();
-  const auto current = std::chrono::system_clock::now();
-  const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(current - epoch);
-  return elapsed.count() / 1000000.0;
-}
+/**
+ * Wait counter for monitoring other threads.
+ */
+class WaitCounter final {
+ public:
+  /**
+   * Constructor.
+   * @param initial The initial value of the counter.
+   */
+  explicit WaitCounter(int32_t initial = 0);
 
-inline void Sleep(double sec) {
+  /**
+   * Adds a value to the counter.
+   * @param increment The incremental value.  Use a nagative for decrement.
+   */
+  void Add(int32_t increment = 1);
+
+  /**
+   * Gets the current value of the counter.
+   * @return The current value of the counter.
+   */
+  int32_t Get() const;
+
+  /**
+   * Decrements a value from the counter and notify if the result value is zero or less.
+   * @param decrement The decremental value.
+   */
+  void Done(int32_t decrement = 1);
+
+  /**
+   * Waits for the counter value to be zero or less.
+   * @param timeout The timeout in seconds to wait.   Zero means no wait.  Negative means
+   * unlimited.
+   * @return True if successful or false on timeout.
+   */
+  bool Wait(double timeout = -1);
+
+ private:
+  /** The counter of events. */
+  std::atomic_int32_t count_;
+  /** The mutex to guard the counter. */
+  std::mutex mutex_;
+  /** The conditional variable to notify the change. */
+  std::condition_variable cond_;
+};
+
+/**
+ * Broker to send a signal to another thread.
+ */
+class SignalBroker final {
+  friend class Waiter;
+ public:
+  /**
+   * Handler to wait for the signal.
+   * @details The constructor should be called before checking the resource.  Then, the Wait
+   * method should be called if the resource state doesn't satisfy the required condition.
+   */
+  class Waiter {
+   public:
+    /**
+     * Constructor.
+     * @param broker The broker object.
+     */
+    explicit Waiter(SignalBroker* broker);
+
+    /**
+     * Destructor.
+     */
+    ~Waiter();
+
+    /**
+     * Waits for a signal to happen.
+     * @param timeout The timeout in seconds to wait.   Zero means no wait.  Negative means
+     * unlimited.
+     * @return True if successful or false on timeout.
+     * @details This detects only signals which happen during this method is running.  In other
+     * words, signals which were sent before the call are not ignored.
+     **/
+    bool Wait(double timeout = -1);
+
+   private:
+    /** The broker object. */
+    SignalBroker* broker_;
+  };
+
+  /**
+   * Default constructor.
+   */
+  SignalBroker();
+
+  /**
+   * Sends a signal identified by a key.
+   * @param all If true, notification is sent to all waiting threads.  If false, it is sent to
+   * only one waiting thread.
+   * @return True if the signal is received by an waiting thread, or false if not.
+   */
+  bool Send(bool all = true);
+
+ private:
+  /** The number of waiting threads. */
+  int32_t wait_count_;
+  /** The mutex to guard the counter. */
+  std::mutex mutex_;
+  /** The conditional variable to notify the change. */
+  std::condition_variable cond_;
+  /** The mutex to guard notification. */
+  SpinSharedMutex notify_mutex_;
+};
+
+/**
+ * Broker to send a signal associated with a key to another thread.
+ */
+template<typename KEYTYPE>
+class KeySignalBroker final {
+  friend class Waiter;
+ public:
+  /**
+   * Handler to wait for the signal.
+   * @details The constructor should be called before checking the resource.  Then, the Wait
+   * method should be called if the resource state doesn't satisfy the required condition.
+   */
+  class Waiter {
+   public:
+    /**
+     * Constructor.
+     * @param broker The broker object.
+     * @param key The key of the signal.
+     */
+    Waiter(KeySignalBroker* broker, const KEYTYPE& key);
+
+    /**
+     * Destructor.
+     */
+    ~Waiter();
+
+    /**
+     * Waits for a signal to happen.
+     * @param timeout The timeout in seconds to wait.   Zero means no wait.  Negative means
+     * unlimited.
+     * @return True if successful or false on timeout.
+     * @details This detects only signals which happen during this method is running.  In other
+     * words, signals which were sent before the call are not ignored.
+     **/
+    bool Wait(double timeout = -1);
+
+   private:
+    /** The broker object. */
+    KeySignalBroker* broker_;
+    /** The key of the signal. */
+    KEYTYPE key_;
+  };
+
+  /**
+   * Default constructor.
+   */
+  KeySignalBroker();
+
+  /**
+   * Sends a signal identified by a key.
+   * @param key The key of the signal.
+   * @param all If true, notification is sent to all waiting threads.  If false, it is sent to
+   * only one waiting thread.
+   * @return True if the signal is received by an waiting thread, or false if not.
+   */
+  bool Send(const KEYTYPE& key, bool all = true);
+
+ private:
+  /** The set of event keys and the wait count. */
+  std::map<KEYTYPE, int32_t> counts_;
+  /** The mutex to guard the counter. */
+  std::mutex mutex_;
+  /** The conditional variable to notify the change. */
+  std::condition_variable cond_;
+  /** The mutex to guard notification. */
+  SpinSharedMutex notify_mutex_;
+};
+
+/**
+ * Slotted broker to send a signal associated with a key to another thread.
+ */
+template<typename KEYTYPE>
+class SlottedKeySignalBroker final {
+  friend class Waiter;
+ public:
+  /**
+   * Handler to wait for the signal.
+   * @details The constructor should be called before checking the resource.  Then, the Wait
+   * method should be called if the resource state doesn't satisfy the required condition.
+   */
+  class Waiter {
+   public:
+    /**
+     * Constructor.
+     * @param broker The broker object.
+     * @param key The key of the signal.
+     */
+    Waiter(SlottedKeySignalBroker<KEYTYPE>* broker, const KEYTYPE& key);
+
+    /**
+     * Waits for a signal to happen.
+     * @param timeout The timeout in seconds to wait.   Zero means no wait.  Negative means
+     * unlimited.
+     * @return True if successful or false on timeout.
+     * @details This detects only signals which happen during this method is running.  In other
+     * words, signals which were sent before the call are not ignored.
+     **/
+    bool Wait(double timeout = -1);
+
+   private:
+    /** The waiter of the key slot. */
+    typename KeySignalBroker<KEYTYPE>::Waiter slot_waiter_;
+  };
+
+  /**
+   * Default constructor.
+   * @param num_slots The number of slots.
+   */
+  explicit SlottedKeySignalBroker(int32_t num_slots);
+
+  /**
+   * Default constructor.
+   * @param num_slots The number of slots.
+   */
+  ~SlottedKeySignalBroker();
+
+  /**
+   * Sends a signal identified by a key.
+   * @param key The key of the signal.
+   * @param all If true, notification is sent to all waiting threads.  If false, it is sent to
+   * only one waiting thread.
+   * @return True if the signal is received by an waiting thread, or false if not.
+   */
+  bool Send(const KEYTYPE& key, bool all = true);
+
+ private:
+  /** The number of the slots. */
+  int32_t num_slots_;
+  /** The array of the slots. */
+  KeySignalBroker<KEYTYPE>* slots_;
+};
+
+/**
+ * Scoped counter for auto increment and decrement.
+ */
+template<typename T>
+class ScopedCounter final {
+ public:
+  /**
+   * Constructor.
+   * @param count The pointer to the counter object.
+   * @param increment The value to add in the constructor and subtract in the destructor.
+   */
+  explicit ScopedCounter(T* count, int32_t increment = 1);
+
+  /**
+   * Destructor.
+   */
+  ~ScopedCounter();
+
+  /**
+   * Copy and assignment are disabled.
+   */
+  explicit ScopedCounter(const ScopedCounter& rhs) = delete;
+  ScopedCounter& operator =(const ScopedCounter& rhs) = delete;
+
+ private:
+  /** The pointer to the counter object. */
+  T* count_;
+  /** The value to add and subtract. */
+  T increment_;
+};
+
+inline void SleepThread(double sec) {
   std::this_thread::sleep_for(std::chrono::microseconds(static_cast<int64_t>(sec * 1000000)));
 }
 
@@ -1258,7 +1518,7 @@ inline void TaskQueue::Stop(double timeout) {
       }
     }
     cond_.notify_all();
-    Sleep(0.01);
+    SleepThread(0.01);
   }
   running_.store(false);
   cond_.notify_all();
@@ -1268,7 +1528,6 @@ inline void TaskQueue::Stop(double timeout) {
   threads_.clear();
   num_tasks_.store(0);
 }
-
 
 inline void TaskQueue::Add(std::unique_ptr<Task> task) {
   {
@@ -1285,6 +1544,190 @@ inline void TaskQueue::Add(TaskLambdaType task) {
 
 inline int32_t TaskQueue::GetSize() {
   return num_tasks_.load();
+}
+
+inline WaitCounter::WaitCounter(int32_t initial) : count_(initial) {}
+
+inline void WaitCounter::Add(int32_t increment) {
+  count_.fetch_add(increment);
+}
+
+inline int32_t WaitCounter::Get() const {
+  return count_;
+}
+
+inline void WaitCounter::Done(int32_t decrement) {
+  if (count_.fetch_sub(decrement) <= decrement) {
+    cond_.notify_all();
+  }
+}
+
+inline bool WaitCounter::Wait(double timeout) {
+  if (timeout == 0) {
+    return count_.load() <= 0;
+  }
+  if (timeout < 0) {
+    timeout = UINT32MAX;
+  }
+  const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::microseconds(static_cast<int64_t>(timeout * 1000000));
+  std::unique_lock<std::mutex> lock(mutex_);
+  while (count_.load() > 0) {
+    if (cond_.wait_until(lock, deadline) == std::cv_status::timeout) {
+      return count_.load() <= 0;
+    }
+  }
+  return true;
+}
+
+inline SignalBroker::SignalBroker() : wait_count_(false), mutex_(), cond_(), notify_mutex_() {}
+
+inline bool SignalBroker::Send(bool all) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (wait_count_ == 0) {
+      return false;
+    }
+    wait_count_ = 0;
+  }
+  std::lock_guard lock(notify_mutex_);
+  if (all) {
+    cond_.notify_all();
+  } else {
+    cond_.notify_one();
+  }
+  return true;
+}
+
+inline SignalBroker::Waiter::Waiter(SignalBroker* broker) : broker_(broker) {
+  broker_->notify_mutex_.lock_shared();
+}
+
+inline SignalBroker::Waiter::~Waiter() {
+  broker_->notify_mutex_.unlock_shared();
+}
+
+inline bool SignalBroker::Waiter::Wait(double timeout) {
+  if (timeout < 0) {
+    timeout = UINT32MAX;
+  }
+  const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::microseconds(static_cast<int64_t>(timeout * 1000000));
+  std::unique_lock<std::mutex> lock(broker_->mutex_);
+  broker_->wait_count_++;
+  while (broker_->wait_count_ != 0) {
+    broker_->notify_mutex_.unlock_shared();
+    auto wait_rv = broker_->cond_.wait_until(lock, deadline);
+    broker_->notify_mutex_.lock_shared();
+    if (wait_rv == std::cv_status::timeout) {
+      if (broker_->wait_count_ == 0) {
+        return true;
+      }
+      broker_->wait_count_--;
+      return false;
+    }
+  }
+  return true;
+}
+
+template<typename KEYTYPE>
+inline KeySignalBroker<KEYTYPE>::KeySignalBroker()
+    : counts_(), mutex_(), cond_(), notify_mutex_() {}
+
+template<typename KEYTYPE>
+inline bool KeySignalBroker<KEYTYPE>::Send(const KEYTYPE& key, bool all) {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (counts_.erase(key) == 0) {
+      return false;
+    }
+  }
+  std::lock_guard lock(notify_mutex_);
+  if (all) {
+    cond_.notify_all();
+  } else {
+    cond_.notify_one();
+  }
+  return true;
+}
+
+template<typename KEYTYPE>
+inline KeySignalBroker<KEYTYPE>::Waiter::Waiter(KeySignalBroker* broker, const KEYTYPE& key)
+    : broker_(broker), key_(key) {
+  broker_->notify_mutex_.lock_shared();
+}
+
+template<typename KEYTYPE>
+inline KeySignalBroker<KEYTYPE>::Waiter::~Waiter() {
+  broker_->notify_mutex_.unlock_shared();
+}
+
+template<typename KEYTYPE>
+inline bool KeySignalBroker<KEYTYPE>::Waiter::Wait(double timeout) {
+  if (timeout < 0) {
+    timeout = UINT32MAX;
+  }
+  const auto deadline = std::chrono::steady_clock::now() +
+      std::chrono::microseconds(static_cast<int64_t>(timeout * 1000000));
+  std::unique_lock<std::mutex> lock(broker_->mutex_);
+  broker_->counts_[key_]++;
+  while (broker_->counts_.find(key_) != broker_->counts_.end()) {
+    broker_->notify_mutex_.unlock_shared();
+    auto wait_rv = broker_->cond_.wait_until(lock, deadline);
+    broker_->notify_mutex_.lock_shared();
+    if (wait_rv == std::cv_status::timeout) {
+      auto it = broker_->counts_.find(key_);
+      if (it == broker_->counts_.end()) {
+        return true;
+      }
+      if (it->second > 1) {
+        it->second--;
+      } else {
+        broker_->counts_.erase(it);
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
+template<typename KEYTYPE>
+inline SlottedKeySignalBroker<KEYTYPE>::SlottedKeySignalBroker(int32_t num_slots)
+    : num_slots_(num_slots) {
+  slots_ = new KeySignalBroker<KEYTYPE>[num_slots];
+}
+
+template<typename KEYTYPE>
+inline SlottedKeySignalBroker<KEYTYPE>::~SlottedKeySignalBroker() {
+  delete[] slots_;
+}
+
+template<typename KEYTYPE>
+inline bool SlottedKeySignalBroker<KEYTYPE>::Send(const KEYTYPE& key, bool all) {
+  const int32_t bucket_index = static_cast<uint32_t>(std::hash<KEYTYPE>{}(key)) % num_slots_;
+  return slots_[bucket_index].Send(key, all);
+}
+
+template<typename KEYTYPE>
+inline SlottedKeySignalBroker<KEYTYPE>::Waiter::Waiter(
+    SlottedKeySignalBroker<KEYTYPE>* broker, const KEYTYPE& key)
+    : slot_waiter_(&broker->slots_[
+          static_cast<uint32_t>(std::hash<KEYTYPE>{}(key)) % broker->num_slots_], key) {}
+
+template<typename KEYTYPE>
+inline bool SlottedKeySignalBroker<KEYTYPE>::Waiter::Wait(double timeout) {
+  return slot_waiter_.Wait(timeout);
+}
+
+template<typename T>
+inline ScopedCounter<T>::ScopedCounter(T* count, int32_t increment)
+    : count_(count), increment_(increment) {
+  *count_ += increment_;
+}
+
+template<typename T>
+inline ScopedCounter<T>::~ScopedCounter() {
+  *count_ -= increment_;
 }
 
 }  // namespace tkrzw

@@ -52,6 +52,7 @@ class PositionalParallelFileImpl final {
   Status GetPath(std::string* path);
   Status Rename(const std::string& new_path);
   Status DisablePathOperations();
+  bool IsOpen();
   int64_t GetBlockSize();
   bool IsDirectIO();
 
@@ -216,6 +217,9 @@ Status PositionalParallelFileImpl::Close() {
     status |= TruncateFileInternally(file_handle_, trunc_size);
     retruncate =
         !(access_options_ & PositionalFile::ACCESS_PADDING) && file_size_.load() != trunc_size;
+    if ((open_options_ & File::OPEN_SYNC_HARD) && !FlushFileBuffers(file_handle_)) {
+      status |= GetSysErrorStatus("FlushFileBuffers", GetLastError());
+    }
   }
 
   // Unlocks the file.
@@ -327,9 +331,13 @@ Status PositionalParallelFileImpl::Truncate(int64_t size) {
     status |= page_cache_->Flush(0, size);
     page_cache_->Clear();
   }
-  int64_t new_trunc_size =
-      std::max(std::max(size, static_cast<int64_t>(PAGE_SIZE)), alloc_init_size_);
-  new_trunc_size = AlignNumber(new_trunc_size, std::max<int64_t>(PAGE_SIZE, block_size_));
+  int64_t new_trunc_size = 0;
+  if (alloc_inc_factor_ <= 0) {
+    new_trunc_size = std::max(size, alloc_init_size_);
+  } else {
+    new_trunc_size = std::max(std::max(size, static_cast<int64_t>(PAGE_SIZE)), alloc_init_size_);
+    new_trunc_size = AlignNumber(new_trunc_size, std::max<int64_t>(PAGE_SIZE, block_size_));
+  }
   status |= TruncateFileInternally(file_handle_, new_trunc_size);
   if (status == Status::SUCCESS) {
     file_size_.store(size);
@@ -344,6 +352,9 @@ Status PositionalParallelFileImpl::Truncate(int64_t size) {
 Status PositionalParallelFileImpl::TruncateFakely(int64_t size) {
   if (file_handle_ == nullptr) {
     return Status(Status::PRECONDITION_ERROR, "not opened file");
+  }
+  if (size > trunc_size_.load()) {
+    return Status(Status::INFEASIBLE_ERROR, "unable to increase the file size");
   }
   file_size_.store(size);
   return Status(Status::SUCCESS);
@@ -470,6 +481,10 @@ Status PositionalParallelFileImpl::DisablePathOperations() {
   return Status(Status::SUCCESS);
 }
 
+bool PositionalParallelFileImpl::IsOpen() {
+  return file_handle_ != nullptr;
+}
+
 int64_t PositionalParallelFileImpl::GetBlockSize() {
   return block_size_;
 }
@@ -484,6 +499,10 @@ Status PositionalParallelFileImpl::AllocateSpace(int64_t min_size) {
   }
   std::lock_guard<std::mutex> lock(mutex_);
   if (min_size <= trunc_size_.load()) {
+    return Status(Status::SUCCESS);
+  }
+  if (alloc_inc_factor_ <= 0) {
+    trunc_size_.store(min_size);
     return Status(Status::SUCCESS);
   }
   int64_t new_trunc_size =
@@ -672,7 +691,7 @@ Status PositionalParallelFile::SetAccessStrategy(int64_t block_size, int32_t opt
 }
 
 Status PositionalParallelFile::SetAllocationStrategy(int64_t init_size, double inc_factor) {
-  assert(init_size > 0 && inc_factor > 0);
+  assert(init_size >= 0 && inc_factor >= 0);
   return impl_->SetAllocationStrategy(init_size, inc_factor);
 }
 
@@ -692,6 +711,10 @@ Status PositionalParallelFile::Rename(const std::string& new_path) {
 
 Status PositionalParallelFile::DisablePathOperations() {
   return impl_->DisablePathOperations();
+}
+
+bool PositionalParallelFile::IsOpen() const {
+  return impl_->IsOpen();
 }
 
 int64_t PositionalParallelFile::GetBlockSize() const {
@@ -722,6 +745,7 @@ class PositionalAtomicFileImpl final {
   Status GetPath(std::string* path);
   Status Rename(const std::string& new_path);
   Status DisablePathOperations();
+  bool IsOpen();
   int64_t GetBlockSize();
   bool IsDirectIO();
 
@@ -882,6 +906,9 @@ Status PositionalAtomicFileImpl::Close() {
     status |= TruncateFileInternally(file_handle_, trunc_size);
     retruncate =
         !(access_options_ & PositionalFile::ACCESS_PADDING) && file_size_ != trunc_size;
+    if ((open_options_ & File::OPEN_SYNC_HARD) && !FlushFileBuffers(file_handle_)) {
+      status |= GetSysErrorStatus("FlushFileBuffers", GetLastError());
+    }
   }
 
   // Unlocks the file.
@@ -986,12 +1013,12 @@ Status PositionalAtomicFileImpl::Truncate(int64_t size) {
     status |= page_cache_->Flush(0, size);
     page_cache_->Clear();
   }
-  int64_t new_trunc_size =
-      std::max(std::max(size, static_cast<int64_t>(PAGE_SIZE)), alloc_init_size_);
-  const int64_t alignment = std::max<int64_t>(PAGE_SIZE, block_size_);
-  const int64_t diff = new_trunc_size % alignment;
-  if (diff > 0) {
-    new_trunc_size += alignment - diff;
+  int64_t new_trunc_size = 0;
+  if (alloc_inc_factor_ <= 0) {
+    new_trunc_size = std::max(size, alloc_init_size_);
+  } else {
+    new_trunc_size = std::max(std::max(size, static_cast<int64_t>(PAGE_SIZE)), alloc_init_size_);
+    new_trunc_size = AlignNumber(new_trunc_size, std::max<int64_t>(PAGE_SIZE, block_size_));
   }
   status |= TruncateFileInternally(file_handle_, new_trunc_size);
   if (status == Status::SUCCESS) {
@@ -1008,6 +1035,9 @@ Status PositionalAtomicFileImpl::TruncateFakely(int64_t size) {
   std::lock_guard<std::shared_mutex> lock(mutex_);
   if (file_handle_ == nullptr) {
     return Status(Status::PRECONDITION_ERROR, "not opened file");
+  }
+  if (size > trunc_size_) {
+    return Status(Status::INFEASIBLE_ERROR, "unable to increase the file size");
   }
   file_size_ = size;
   return Status(Status::SUCCESS);
@@ -1143,6 +1173,11 @@ Status PositionalAtomicFileImpl::DisablePathOperations() {
   return Status(Status::SUCCESS);
 }
 
+bool PositionalAtomicFileImpl::IsOpen() {
+  std::shared_lock<std::shared_mutex> lock(mutex_);
+  return file_handle_ != nullptr;
+}
+
 int64_t PositionalAtomicFileImpl::GetBlockSize() {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   return block_size_;
@@ -1155,6 +1190,10 @@ bool PositionalAtomicFileImpl::IsDirectIO() {
 
 Status PositionalAtomicFileImpl::AllocateSpace(int64_t min_size) {
   if (min_size <= trunc_size_) {
+    return Status(Status::SUCCESS);
+  }
+  if (alloc_inc_factor_ <= 0) {
+    trunc_size_ = min_size;
     return Status(Status::SUCCESS);
   }
   int64_t new_trunc_size =
@@ -1342,7 +1381,7 @@ Status PositionalAtomicFile::SetAccessStrategy(int64_t block_size, int32_t optio
 }
 
 Status PositionalAtomicFile::SetAllocationStrategy(int64_t init_size, double inc_factor) {
-  assert(init_size > 0 && inc_factor > 0);
+  assert(init_size >= 0 && inc_factor >= 0);
   return impl_->SetAllocationStrategy(init_size, inc_factor);
 }
 
@@ -1362,6 +1401,10 @@ Status PositionalAtomicFile::Rename(const std::string& new_path) {
 
 Status PositionalAtomicFile::DisablePathOperations() {
   return impl_->DisablePathOperations();
+}
+
+bool PositionalAtomicFile::IsOpen() const {
+  return impl_->IsOpen();
 }
 
 int64_t PositionalAtomicFile::GetBlockSize() const {

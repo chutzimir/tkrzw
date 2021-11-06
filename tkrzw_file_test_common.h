@@ -26,6 +26,7 @@ using namespace testing;
 class CommonFileTest : public Test {
  protected:
   void EmptyFileTest(tkrzw::File* file);
+  void SmallFileTest(tkrzw::File* file);
   void SimpleReadTest(tkrzw::File* file);
   void SimpleWriteTest(tkrzw::File* file);
   void ReallocWriteTest(tkrzw::File* file);
@@ -43,8 +44,10 @@ class CommonFileTest : public Test {
 void CommonFileTest::EmptyFileTest(tkrzw::File* file) {
   tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
   const std::string file_path = tmp_dir.MakeUniquePath();
+  EXPECT_FALSE(file->IsOpen());
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->SetAllocationStrategy(1, 1.2));
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->Open(file_path, true, tkrzw::File::OPEN_DEFAULT));
+  EXPECT_TRUE(file->IsOpen());
   int64_t file_size = -1;
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->GetSize(&file_size));
   EXPECT_EQ(0, file_size);
@@ -68,6 +71,59 @@ void CommonFileTest::EmptyFileTest(tkrzw::File* file) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->CopyProperties(tmp_file.get()));
   EXPECT_EQ(tkrzw::Status::SUCCESS, tmp_file->Open(file_path, true, tkrzw::File::OPEN_TRUNCATE));
   EXPECT_EQ(tkrzw::Status::SUCCESS, tmp_file->Close());
+}
+
+void CommonFileTest::SmallFileTest(tkrzw::File* file) {
+  tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
+  const std::string file_path = tmp_dir.MakeUniquePath();
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->SetAllocationStrategy(0, 0));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Open(file_path, true, tkrzw::File::OPEN_DEFAULT));
+  std::string total_data;
+  for (int32_t i = 0; i < 20; i++) {
+    const std::string data(i % 3 + 1, 'a' + i % 3);
+    if (i % 2 == 0) {
+      EXPECT_EQ(tkrzw::Status::SUCCESS, file->Write(total_data.size(), data.data(), data.size()));
+    } else {
+      int64_t new_off = 0;
+      EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append(data.data(), data.size(), &new_off));
+      EXPECT_EQ(total_data.size(), new_off);
+    }
+    total_data += data;
+    if (file->IsMemoryMapping()) {
+      EXPECT_EQ(tkrzw::AlignNumber(total_data.size(), tkrzw::PAGE_SIZE),
+                tkrzw::GetFileSize(file_path));
+    } else {
+      EXPECT_EQ(total_data.size(), tkrzw::GetFileSize(file_path));
+    }
+    char buf[5];
+    EXPECT_EQ(tkrzw::Status::SUCCESS,
+              file->Read(total_data.size() - data.size(), buf, data.size()));
+    EXPECT_EQ(data, std::string_view(buf, data.size()));
+  }
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
+  EXPECT_EQ(total_data.size(), tkrzw::GetFileSize(file_path));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Open(file_path, true, tkrzw::File::OPEN_DEFAULT));
+  char buf[8192];
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Read(0, buf, total_data.size()));
+  EXPECT_EQ(total_data, std::string_view(buf, total_data.size()));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Truncate(5));
+  if (file->IsMemoryMapping()) {
+    EXPECT_EQ(tkrzw::PAGE_SIZE, tkrzw::GetFileSize(file_path));
+  } else {
+    EXPECT_EQ(5, tkrzw::GetFileSize(file_path));
+  }
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
+  EXPECT_EQ(5, tkrzw::GetFileSize(file_path));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->SetAllocationStrategy(1, 2));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Open(file_path, true, tkrzw::File::OPEN_DEFAULT));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Write(0, "0123456789", 10));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Read(0, buf, 10));
+  EXPECT_EQ("0123456789", std::string_view(buf, 10));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Truncate(5));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Synchronize(false));
+  EXPECT_EQ(5, tkrzw::GetFileSize(file_path));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
+  EXPECT_EQ(5, tkrzw::GetFileSize(file_path));
 }
 
 void CommonFileTest::SimpleReadTest(tkrzw::File* file) {
@@ -159,9 +215,10 @@ void CommonFileTest::TruncateTest(tkrzw::File* file) {
   EXPECT_EQ(tkrzw::Status::SUCCESS,
             file->Open(file_path, true, tkrzw::File::OPEN_TRUNCATE));
   EXPECT_EQ(0, file->GetSizeSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Truncate(65536));
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->TruncateFakely(8192));
   EXPECT_EQ(8192, file->GetSizeSimple());
-  file->Read(4096, buf, 3);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->Read(4096, buf, 3));
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->Append("abc", 3, &offset));
   EXPECT_EQ(8192, offset);
   EXPECT_EQ(8195, file->GetSizeSimple());
@@ -179,10 +236,9 @@ void CommonFileTest::TruncateTest(tkrzw::File* file) {
   EXPECT_EQ(1027, file->GetSizeSimple());
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->Read(1024, buf, 3));
   EXPECT_EQ("abc", std::string_view(buf, 3));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->TruncateFakely(1978));
-  EXPECT_EQ(1978, file->GetSizeSimple());
-  EXPECT_EQ(tkrzw::Status::SUCCESS, file->TruncateFakely(65536));
-  EXPECT_EQ(65536, file->GetSizeSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, file->TruncateFakely(512));
+  EXPECT_EQ(512, file->GetSizeSimple());
+  EXPECT_EQ(tkrzw::Status::INFEASIBLE_ERROR, file->TruncateFakely(65536));
   EXPECT_EQ(tkrzw::Status::SUCCESS, file->Close());
 }
 
@@ -396,7 +452,7 @@ void CommonFileTest::FileReaderTest(tkrzw::File* file) {
     EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::WriteFile(file_path, content));
     EXPECT_EQ(tkrzw::Status::SUCCESS, file->Open(file_path, false));
     tkrzw::FileReader reader(file);
-    for (int i = 0; i < 100; i++) {
+    for (int32_t i = 0; i < 100; i++) {
       std::string line;
       EXPECT_EQ(tkrzw::Status::SUCCESS, reader.ReadLine(&line));
       EXPECT_EQ(expected_line, line);
@@ -422,7 +478,8 @@ void CommonFileTest::FlatRecordTest(tkrzw::File* file) {
   }
   reader_buffer_sizes.emplace_back(0);
   tkrzw::FlatRecord rec(file);
-  for (const auto& data_size : data_sizes) {
+  for (size_t i = 0; i < data_sizes.size(); i++) {
+    const auto& data_size = data_sizes[i];
     std::string data(data_size, 'v');
     if (data_size > 0) {
       data.front() = 'A';
@@ -430,10 +487,13 @@ void CommonFileTest::FlatRecordTest(tkrzw::File* file) {
     if (data_size > 1) {
       data.back() = 'Z';
     }
-    EXPECT_EQ(tkrzw::Status::SUCCESS, rec.Write(data));
+    const tkrzw::FlatRecord::RecordType rec_type =
+        i % 2 == 0 ? tkrzw::FlatRecord::RECORD_NORMAL : tkrzw::FlatRecord::RECORD_METADATA;
+    EXPECT_EQ(tkrzw::Status::SUCCESS, rec.Write(data, rec_type));
     const int64_t offset = rec.GetOffset();
     EXPECT_EQ(tkrzw::Status::SUCCESS, rec.Read(offset));
     EXPECT_EQ(data, rec.GetData());
+    EXPECT_EQ(rec_type, rec.GetRecordType());
   }
   const int64_t end_offset = file->GetSizeSimple();
   int64_t offset = 0;
@@ -448,6 +508,11 @@ void CommonFileTest::FlatRecordTest(tkrzw::File* file) {
       data.back() = 'Z';
     }
     EXPECT_EQ(data, rec.GetData());
+    if (index % 2 == 0) {
+      EXPECT_EQ(tkrzw::FlatRecord::RECORD_NORMAL, rec.GetRecordType());
+    } else {
+      EXPECT_EQ(tkrzw::FlatRecord::RECORD_METADATA, rec.GetRecordType());
+    }
     offset += rec.GetWholeSize();
     index++;
   }
@@ -457,7 +522,8 @@ void CommonFileTest::FlatRecordTest(tkrzw::File* file) {
     tkrzw::FlatRecordReader reader(file, reader_buffer_size);
     while (true) {
       std::string_view data;
-      const tkrzw::Status status = reader.Read(&data);
+      tkrzw::FlatRecord::RecordType rec_type;
+      const tkrzw::Status status = reader.Read(&data, &rec_type);
       if (status != tkrzw::Status::SUCCESS) {
         EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
         break;
@@ -467,6 +533,11 @@ void CommonFileTest::FlatRecordTest(tkrzw::File* file) {
       }
       if (data.size() > 1) {
         EXPECT_EQ('Z', data.back());
+      }
+      if (actual_sizes.size() % 2 == 0) {
+        EXPECT_EQ(tkrzw::FlatRecord::RECORD_NORMAL, rec_type);
+      } else {
+        EXPECT_EQ(tkrzw::FlatRecord::RECORD_METADATA, rec_type);
       }
       actual_sizes.emplace_back(data.size());
     }

@@ -60,6 +60,11 @@ TEST(FileUtilTest, NormalizePath) {
   EXPECT_EQ("a", tkrzw::NormalizePath("a/b/c/../.."));
   EXPECT_EQ("/a/d", tkrzw::NormalizePath("/a/./b/./c/../../d"));
   EXPECT_EQ("/d", tkrzw::NormalizePath("/a/../b/../c/../../d"));
+  EXPECT_EQ("../tako", tkrzw::NormalizePath("../tako"));
+  EXPECT_EQ("../../tako", tkrzw::NormalizePath(".././../tako"));
+  EXPECT_EQ("../tako", tkrzw::NormalizePath("../tako/ika/.."));
+  EXPECT_EQ("..", tkrzw::NormalizePath("../tako/ika/../.."));
+  EXPECT_EQ("../..", tkrzw::NormalizePath("../tako/ika/../../.."));
   EXPECT_EQ("c:/tako/uni/kani", tkrzw::NormalizePath("c:/tako/ika/../uni/./kani"));
 }
 
@@ -75,6 +80,8 @@ TEST(FileUtilTest, PathToBaseName) {
   EXPECT_EQ("c", tkrzw::PathToBaseName("a/b/c"));
   EXPECT_EQ("c", tkrzw::PathToBaseName("/a/b/c"));
   EXPECT_EQ("c", tkrzw::PathToBaseName("/a/b/c/"));
+  EXPECT_EQ("var", tkrzw::PathToBaseName("/var/"));
+  EXPECT_EQ("log", tkrzw::PathToBaseName("/var/log/"));
 }
 
 TEST(FileUtilTest, PathToDirectoryName) {
@@ -89,6 +96,8 @@ TEST(FileUtilTest, PathToDirectoryName) {
   EXPECT_EQ("a/b", tkrzw::PathToDirectoryName("a/b/c"));
   EXPECT_EQ("/a/b", tkrzw::PathToDirectoryName("/a/b/c"));
   EXPECT_EQ("/a/b", tkrzw::PathToDirectoryName("/a/b/c/"));
+  EXPECT_EQ("/", tkrzw::PathToDirectoryName("/var/"));
+  EXPECT_EQ("/var", tkrzw::PathToDirectoryName("/var/log/"));
 }
 
 TEST(FileUtilTest, PathToExtension) {
@@ -146,9 +155,12 @@ TEST(FileUtilTest, FileOperations) {
   EXPECT_FALSE(tkrzw::PathIsDirectory(file_path));
   EXPECT_EQ(8, tkrzw::GetFileSize(file_path));
   std::string content;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::ReadFile(file_path, &content, 3));
+  EXPECT_EQ("abc", content);
   EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::ReadFile(file_path, &content));
   EXPECT_EQ("abc\ndef\n", content);
   EXPECT_EQ("abc\ndef\n", tkrzw::ReadFileSimple(file_path));
+  EXPECT_EQ("abc\n", tkrzw::ReadFileSimple(file_path, "", 4));
   EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::RemoveFile(file_path));
   EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, tkrzw::ReadFile(file_path, &content));
   EXPECT_EQ("miss", tkrzw::ReadFileSimple(file_path, "miss"));
@@ -176,6 +188,15 @@ TEST(FileUtilTest, FileOperations) {
   EXPECT_EQ(10, tkrzw::GetFileSize(new_file_path));
   EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::RemoveFile(new_file_path));
   EXPECT_EQ(-1, tkrzw::GetFileSize(new_file_path));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::WriteFileAtomic(file_path, "1234", new_file_path));
+  EXPECT_TRUE(tkrzw::PathIsFile(file_path));
+  EXPECT_FALSE(tkrzw::PathIsFile(new_file_path));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::ReadFile(file_path, &content));
+  EXPECT_EQ("1234", content);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::WriteFileAtomic(file_path, "5678"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::ReadFile(file_path, &content));
+  EXPECT_FALSE(tkrzw::PathIsFile(file_path + ".tmp"));
+  EXPECT_EQ("5678", content);
 }
 
 TEST(FileUtilTest, CopyFileData) {
@@ -235,6 +256,10 @@ TEST(FileUtilTest, DirectoryOperation) {
   child_names.clear();
   EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::ReadDirectory(new_dir_path, &child_names));
   EXPECT_THAT(child_names, UnorderedElementsAre("child"));
+
+  EXPECT_EQ(tkrzw::Status::SUCCESS, tkrzw::SynchronizeFile(new_dir_path));
+  EXPECT_EQ(tkrzw::Status::SUCCESS,
+            tkrzw::SynchronizeFile(tkrzw::JoinPath(new_dir_path, "child")));
 }
 
 TEST(FileUtilTest, TemporaryDirectory) {
