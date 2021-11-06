@@ -1,3 +1,10 @@
+tkrzw (1.0.20+dfsg1-1) unstable; urgency=medium
+
+  * New upstream release 1.0.20.
+  * debian/control: Bump Standards-Version to 4.6.0.
+
+ -- Boyuan Yang <byang@debian.org>  Sat, 06 Nov 2021 09:44:01 -0400
+
 tkrzw (1.0.0+dfsg1-1) unstable; urgency=medium
 
   * Initial release.
