@@ -19,10 +19,13 @@
 #include "tkrzw_compress.h"
 #include "tkrzw_dbm.h"
 #include "tkrzw_dbm_common_impl.h"
+#include "tkrzw_dbm_std.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_file_util.h"
 #include "tkrzw_lib_common.h"
 #include "tkrzw_str_util.h"
+#include "tkrzw_thread_util.h"
 
 using namespace testing;
 
@@ -42,6 +45,8 @@ class CommonDBMTest : public Test {
   void RecordMigrationTest(tkrzw::DBM* dbm, tkrzw::File* file);
   void BackIteratorTest(tkrzw::DBM* dbm);
   void IteratorBoundTest(tkrzw::DBM* dbm);
+  void QueueTest(tkrzw::DBM* dbm);
+  void UpdateLoggerTest(tkrzw::DBM* dbm);
 };
 
 inline void CommonDBMTest::FileTest(tkrzw::DBM* dbm, const std::string& path) {
@@ -50,6 +55,7 @@ inline void CommonDBMTest::FileTest(tkrzw::DBM* dbm, const std::string& path) {
   if (!ext.empty()) {
     copy_path += "." + ext;
   }
+  const double time_begin = tkrzw::GetWallTime();
   EXPECT_FALSE(dbm->IsOpen());
   EXPECT_FALSE(dbm->IsWritable());
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Open(path, true));
@@ -61,8 +67,12 @@ inline void CommonDBMTest::FileTest(tkrzw::DBM* dbm, const std::string& path) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Remove("bb"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
+  const double time_end = tkrzw::GetWallTime();
   EXPECT_GT(tkrzw::GetFileSize(path), 0);
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Open(path, true));
+  const double timestamp = dbm->GetTimestampSimple();
+  EXPECT_GE(timestamp, time_begin - 1);
+  EXPECT_LE(timestamp, time_end + 1);
   EXPECT_EQ(2, dbm->CountSimple());
   EXPECT_EQ("AA", dbm->GetSimple("a"));
   EXPECT_EQ("CCCC", dbm->GetSimple("ccc"));
@@ -103,7 +113,7 @@ inline void CommonDBMTest::FileTest(tkrzw::DBM* dbm, const std::string& path) {
   EXPECT_EQ("XX", dbm->GetSimple("x"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, new_dbm->Close());
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Close());
-  for (int i = 0; i < 4; i++) {
+  for (int32_t i = 0; i < 4; i++) {
     auto tmp_dbm = dbm->MakeDBM();
     EXPECT_EQ(dbm->GetType(), tmp_dbm->GetType());
     EXPECT_EQ(tkrzw::Status::SUCCESS, tmp_dbm->Open(export_path, i % 2 == 0));
@@ -228,10 +238,17 @@ inline void CommonDBMTest::BasicTest(tkrzw::DBM* dbm) {
   status = iter3->Get();
   EXPECT_TRUE(status == tkrzw::Status::SUCCESS || status == tkrzw::Status::NOT_FOUND_ERROR);
   EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Jump("three"));
-  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Set("hello"));
+  std::string old_key, old_value;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Set("hello", &old_key, &old_value));
+  EXPECT_EQ("three", old_key);
+  EXPECT_EQ("SANSANSAN", old_value);
   EXPECT_EQ("three", iter->GetKey());
   EXPECT_EQ("hello", iter->GetValue());
-  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Remove());
+  old_key.clear();
+  old_value.clear();
+  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Remove(&old_key, &old_value));
+  EXPECT_EQ("three", old_key);
+  EXPECT_EQ("hello", old_value);
   EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, iter->Remove());
   EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, iter->Get());
   status = iter3->Get();
@@ -309,6 +326,65 @@ inline void CommonDBMTest::BasicTest(tkrzw::DBM* dbm) {
       {{"one", "ichi"}, {"two", "ni"}}, ":"));
   EXPECT_EQ("1:ichi", dbm->GetSimple("one"));
   EXPECT_EQ("2:ni", dbm->GetSimple("two"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("key1", "value1"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("key3", "value3"));
+  value.clear();
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Rekey("key1", "key2", false, false, &value));
+  EXPECT_EQ("value1", value);
+  EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, dbm->Get("key1", &value));
+  value.clear();
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Get("key2", &value));
+  EXPECT_EQ("value1", value);
+  EXPECT_EQ(tkrzw::Status::DUPLICATION_ERROR, dbm->Rekey("key2", "key3", false, true, &value));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Get("key2"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Rekey("key2", "key3"));
+  EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, dbm->Get("key2", &value));
+  EXPECT_EQ("value1", dbm->GetSimple("key3", "*"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Rekey("key3", "key4", false, true));
+  EXPECT_EQ("value1", dbm->GetSimple("key3", "*"));
+  EXPECT_EQ("value1", dbm->GetSimple("key4", "*"));
+  for (int32_t size = 0; size <= 32768; size = size * 1.41 + 1) {
+    const std::string value(size, 'x');
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("x", value));
+  }
+  std::map<std::string, std::string> records;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->First());
+  while (true) {
+    status = iter->Step(&key, &value);
+    if (status != tkrzw::Status::SUCCESS) {
+      EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
+      break;
+    }
+    records[key] = value;
+  }
+  EXPECT_EQ(dbm->CountSimple(), records.size());
+  int32_t pop_count = 0;
+  while (true) {
+    status = dbm->PopFirst(&key, &value);
+    if (status != tkrzw::Status::SUCCESS) {
+      EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
+      break;
+    }
+    EXPECT_EQ(tkrzw::SearchMap(records, key, "*"), value);
+    pop_count++;
+  }
+  EXPECT_EQ(records.size(), pop_count);
+  EXPECT_EQ(0, dbm->CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->PushLast("one", 0, &key));
+  EXPECT_EQ(std::string("\0\0\0\0\0\0\0\0", 8), key);
+  EXPECT_EQ("one", dbm->GetSimple(key, "*"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->PushLast("two", 0, &key));
+  EXPECT_EQ(std::string("\0\0\0\0\0\0\0\1", 8), key);
+  EXPECT_EQ("two", dbm->GetSimple(key, "*"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->PopFirst(&key, &value));
+  if (dbm->IsOrdered()) {
+    EXPECT_EQ(std::string("\0\0\0\0\0\0\0\0", 8), key);
+    EXPECT_EQ("one", value);
+  } else {
+    EXPECT_TRUE(value == "one" || value == "two");
+  }
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->PushLast("three"));
+  EXPECT_EQ(2, dbm->CountSimple());
 }
 
 inline void CommonDBMTest::SequenceTest(tkrzw::DBM* dbm) {
@@ -551,14 +627,15 @@ inline void CommonDBMTest::ProcessTest(tkrzw::DBM* dbm) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, iter->First());
   while (true) {
     std::string key, value;
-    tkrzw::DBM::RecordProcessorIteratorGet get_proc(&key, &value);
+    tkrzw::DBM::RecordProcessorIterator get_proc(
+        tkrzw::DBM::RecordProcessor::NOOP, &key, &value);
     tkrzw::Status status = iter->Process(&get_proc, false);
     if (status != tkrzw::Status::SUCCESS) {
       EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
       break;
     }
     EXPECT_TRUE(tkrzw::StrBeginsWith(value, "BEGIN:"));
-    tkrzw::DBM::RecordProcessorIteratorSet set_proc(key);
+    tkrzw::DBM::RecordProcessorIterator set_proc(key, nullptr, nullptr);
     EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Process(&set_proc, true));
     EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Next());
   }
@@ -568,7 +645,8 @@ inline void CommonDBMTest::ProcessTest(tkrzw::DBM* dbm) {
   int32_t count = 0;
   while (true) {
     std::string key, value;
-    tkrzw::DBM::RecordProcessorIteratorGet get_proc(&key, &value);
+    tkrzw::DBM::RecordProcessorIterator get_proc(
+        tkrzw::DBM::RecordProcessor::NOOP, &key, &value);
     tkrzw::Status status = iter->Process(&get_proc, false);
     if (status == tkrzw::Status::SUCCESS) {
       EXPECT_EQ(key, value);
@@ -576,7 +654,8 @@ inline void CommonDBMTest::ProcessTest(tkrzw::DBM* dbm) {
     } else {
       EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
     }
-    tkrzw::DBM::RecordProcessorIteratorRemove remove_proc;
+    tkrzw::DBM::RecordProcessorIterator remove_proc(
+        tkrzw::DBM::RecordProcessor::REMOVE, nullptr, nullptr);
     status = iter->Process(&remove_proc, true);
     if (status != tkrzw::Status::SUCCESS) {
       EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
@@ -611,16 +690,31 @@ inline void CommonDBMTest::ProcessTest(tkrzw::DBM* dbm) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("a", "foo"));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchange("a", "foo", "bar"));
   std::string actual;
-  EXPECT_EQ(tkrzw::Status::INFEASIBLE_ERROR, dbm->CompareExchange("a", "foo", "baz", &actual));
-  EXPECT_EQ("bar", actual);
-  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchange("a", "bar", "qux", &actual));
-  EXPECT_EQ("bar", actual);
-  EXPECT_EQ(tkrzw::Status::SUCCESS,
-            dbm->CompareExchange("z", std::string_view(), "zzz", &actual));
-  EXPECT_EQ("", actual);
+  bool found = false;
   EXPECT_EQ(tkrzw::Status::INFEASIBLE_ERROR,
-            dbm->CompareExchange("z", std::string_view(), "yyy", &actual));
+            dbm->CompareExchange("a", "foo", "baz", &actual, &found));
+  EXPECT_EQ("bar", actual);
+  EXPECT_TRUE(found);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchange("a", "bar", "qux", &actual, &found));
+  EXPECT_EQ("bar", actual);
+  EXPECT_TRUE(found);
+  EXPECT_EQ(tkrzw::Status::SUCCESS,
+            dbm->CompareExchange("z", std::string_view(), "zzz", &actual, &found));
+  EXPECT_EQ("", actual);
+  EXPECT_FALSE(found);
+  EXPECT_EQ(tkrzw::Status::INFEASIBLE_ERROR,
+            dbm->CompareExchange("z", std::string_view(), "yyy", &actual, &found));
   EXPECT_EQ("zzz", actual);
+  EXPECT_TRUE(found);
+  EXPECT_EQ(tkrzw::Status::INFEASIBLE_ERROR, dbm->CompareExchange(
+      "y", tkrzw::DBM::ANY_DATA, tkrzw::DBM::ANY_DATA, &actual, &found));
+  EXPECT_EQ("", actual);
+  EXPECT_FALSE(found);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchange(
+      "z", tkrzw::DBM::ANY_DATA, tkrzw::DBM::ANY_DATA, &actual, &found));
+  EXPECT_EQ("zzz", actual);
+  EXPECT_TRUE(found);
+  EXPECT_EQ("zzz", dbm->GetSimple("z"));
   int64_t current = 0;
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Increment("b", -1, &current, -9));
   EXPECT_EQ(-10, current);
@@ -702,6 +796,70 @@ inline void CommonDBMTest::ProcessTest(tkrzw::DBM* dbm) {
   EXPECT_EQ(2, empty_count);
   EXPECT_EQ("AA:AA:AA:AA", dbm->GetSimple("a"));
   EXPECT_EQ("BB:BB:BB:BB", dbm->GetSimple("b"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->SetMulti({{"c", "CC"}, {"d", "DD"}, {"e", "DD"}}));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->RemoveMulti({"d", "e"}));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->SetMulti({{"c", "C"}, {"d", "D"}}));
+  std::map<std::string, std::string> pop_records;
+  int32_t num_empty_calls = 0;
+  class PopProc : public tkrzw::DBM::RecordProcessor {
+   public:
+    PopProc(std::map<std::string, std::string>* records, int32_t* num_empty_calls)
+        : records_(records), num_empty_calls_(num_empty_calls) {}
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      records_->emplace(key, value);
+      return REMOVE;
+    }
+    std::string_view ProcessEmpty(std::string_view key) override {
+      (*num_empty_calls_)++;
+      return NOOP;
+    }
+   private:
+    std::map<std::string, std::string>* records_;
+    int32_t* num_empty_calls_;
+  };
+  PopProc pop_proc(&pop_records, &num_empty_calls);
+  class GetProc : public tkrzw::DBM::RecordProcessor {
+   public:
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      last_key_ = key;
+      last_value_ = value;
+      return NOOP;
+    }
+    std::string LastKey() const {
+      return last_key_;
+    }
+    std::string LastValue() const {
+      return last_value_;
+    }
+   private:
+    std::string last_key_;
+    std::string last_value_;
+  };
+  GetProc get_proc;
+  while (true) {
+    status = dbm->ProcessFirst(&get_proc, false);
+    bool is_ok = false;
+    if (status == tkrzw::Status::SUCCESS) {
+      is_ok = true;
+    } else {
+      EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
+    }
+    status = dbm->ProcessFirst(&pop_proc, true);
+    if (status != tkrzw::Status::SUCCESS) {
+      EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
+      break;
+    }
+    if (is_ok) {
+      EXPECT_EQ(get_proc.LastValue(), tkrzw::SearchMap(pop_records, get_proc.LastKey(), ""));
+    }
+  }
+  EXPECT_EQ(4, pop_records.size());
+  EXPECT_EQ("AA:AA:AA:AA", pop_records["a"]);
+  EXPECT_EQ("BB:BB:BB:BB", pop_records["b"]);
+  EXPECT_EQ("C", pop_records["c"]);
+  EXPECT_EQ("D", pop_records["d"]);
+  EXPECT_EQ(0, num_empty_calls);
+  EXPECT_EQ(0, dbm->CountSimple());
 }
 
 inline void CommonDBMTest::ProcessMultiTest(tkrzw::DBM* dbm) {
@@ -726,6 +884,15 @@ inline void CommonDBMTest::ProcessMultiTest(tkrzw::DBM* dbm) {
       kv_list({{"1", std::string_view()}, {"3", std::string_view()}, {"4", "hello"}})));
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchangeMulti(
       kv_list({{"4", "hello"}}), kv_list({{"4", std::string_view()}})));
+  EXPECT_EQ(0, dbm->CountSimple());
+  EXPECT_EQ(tkrzw::Status::INFEASIBLE_ERROR, dbm->CompareExchangeMulti(
+      kv_list({{"abc", tkrzw::DBM::ANY_DATA}}), kv_list({{"abc", "def"}})));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchangeMulti(
+      kv_list({{"abc", std::string_view()}}), kv_list({{"abc", "def"}})));
+  EXPECT_EQ("def", dbm->GetSimple("abc"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchangeMulti(
+      kv_list({{"abc", tkrzw::DBM::ANY_DATA}}),
+      kv_list({{"abc", std::string_view()}})));
   EXPECT_EQ(0, dbm->CountSimple());
   constexpr int32_t num_threads = 5;
   constexpr int32_t num_iterations = 10000;
@@ -1375,6 +1542,220 @@ inline void CommonDBMTest::IteratorBoundTest(tkrzw::DBM* dbm) {
   EXPECT_EQ("", iter->GetKey());
   EXPECT_EQ(tkrzw::Status::SUCCESS, iter->JumpUpper("9", false));
   EXPECT_EQ("", iter->GetKey());
+}
+
+inline void CommonDBMTest::QueueTest(tkrzw::DBM* dbm) {
+  int32_t num_producers = 3;
+  int32_t num_consumers = 5;
+  int32_t num_iterations = 10000;
+  std::atomic_int32_t push_count(0);
+  std::atomic_int32_t pop_count(0);
+  tkrzw::SignalBroker broker;
+  auto producer_task =
+      [&](int32_t id) {
+        for (int32_t i = 0; i < num_iterations; i++) {
+          EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->PushLast(tkrzw::StrCat(id, ":", i)));
+          broker.Send();
+          push_count.fetch_add(1);
+        }
+      };
+  auto consumer_task =
+      [&]() {
+        while (true) {
+          tkrzw::SignalBroker::Waiter waiter(&broker);
+          std::string key, value;
+          tkrzw::Status status = dbm->PopFirst(&key, &value);
+          if (status == tkrzw::Status::SUCCESS) {
+            pop_count.fetch_add(1);
+          } else {
+            EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, status);
+            if (!waiter.Wait(0.01) && push_count.load() == num_producers * num_iterations) {
+              break;
+            }
+          }
+        }
+      };
+  std::vector<std::thread> threads;
+  for (int32_t i = 0; i < num_producers; i++) {
+    threads.emplace_back(std::thread(producer_task, i));
+  }
+  for (int32_t i = 0; i < num_consumers; i++) {
+    threads.emplace_back(std::thread(consumer_task));
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  EXPECT_EQ(num_producers * num_iterations, push_count.load());
+  EXPECT_EQ(num_producers * num_iterations, pop_count.load());
+}
+
+inline void CommonDBMTest::UpdateLoggerTest(tkrzw::DBM* dbm) {
+  tkrzw::StdTreeDBM ulog_dbm;
+  tkrzw::DBMUpdateLoggerDBM ulog(&ulog_dbm);
+  dbm->SetUpdateLogger(&ulog);
+  EXPECT_EQ(&ulog, dbm->GetUpdateLogger());
+  for (int32_t i = 1; i < 10; i++) {
+    const std::string key = tkrzw::ToString(i);
+    const std::string value = tkrzw::ToString(i * i);
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set(key, value));
+    EXPECT_EQ(value, ulog_dbm.GetSimple(key));
+  }
+  const bool is_skip = dbm->CountSimple() == 0;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  for (int32_t i = 1; i < 10; i++) {
+    const std::string key = tkrzw::ToString(i);
+    const std::string value = tkrzw::ToString(i * 2);
+    if (i % 2 == 0) {
+      EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set(key, value));
+      EXPECT_EQ(value, ulog_dbm.GetSimple(key));
+    } else {
+      EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Remove(key));
+      EXPECT_EQ(tkrzw::Status::NOT_FOUND_ERROR, ulog_dbm.Get(key));
+    }
+  }
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Clear());
+  EXPECT_EQ(0, dbm->CountSimple());
+  EXPECT_EQ(0, ulog_dbm.CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Append("one", "1", ":"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Append("zero", "0", ":"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  if (is_skip) {
+    EXPECT_EQ("first", dbm->GetSimple("one"));
+  } else {
+    EXPECT_EQ("first:1", dbm->GetSimple("one"));
+  }
+  EXPECT_EQ("first:1", ulog_dbm.GetSimple("one"));
+  EXPECT_EQ("0", dbm->GetSimple("zero"));
+  EXPECT_EQ("0", ulog_dbm.GetSimple("zero"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Remove("zero"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  auto iter = dbm->MakeIterator();
+  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->First());
+  std::string key, value;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Get(&key, &value));
+  EXPECT_EQ("one", key);
+  if (is_skip) {
+    EXPECT_EQ("first", value);
+  } else {
+    EXPECT_EQ("first:1", value);
+  }
+  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Set("helloworld"));
+  if (is_skip) {
+    EXPECT_EQ("first", dbm->GetSimple("one"));
+  } else {
+    EXPECT_EQ("helloworld", dbm->GetSimple("one"));
+  }
+  EXPECT_EQ("helloworld", ulog_dbm.GetSimple("one"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, iter->Remove());
+  if (is_skip) {
+    EXPECT_EQ("first", dbm->GetSimple("one"));
+  } else {
+    EXPECT_EQ("", dbm->GetSimple("one"));
+  }
+  EXPECT_EQ("", ulog_dbm.GetSimple("one"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchange(
+      "two", std::string_view(), "second"));
+  EXPECT_EQ("second", ulog_dbm.GetSimple("two"));
+  typedef std::vector<std::pair<std::string_view, std::string_view>> kv_list;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchangeMulti(
+      kv_list({{"three", std::string_view()}, {"four", std::string_view()}}),
+      kv_list({{"three", "third"}, {"four", "fourth"}})));
+  EXPECT_EQ("third", ulog_dbm.GetSimple("three"));
+  EXPECT_EQ("fourth", ulog_dbm.GetSimple("four"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->CompareExchangeMulti(
+      kv_list({{"three", "third"}, {"four", "fourth"}}),
+      kv_list({{"three", std::string_view()}, {"four", std::string_view()}})));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ("", ulog_dbm.GetSimple("three"));
+  EXPECT_EQ("", ulog_dbm.GetSimple("four"));
+  EXPECT_EQ(1, dbm->CountSimple());
+  EXPECT_EQ(1, ulog_dbm.CountSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Clear());
+  EXPECT_EQ(0, dbm->CountSimple());
+  EXPECT_EQ(0, ulog_dbm.CountSimple());
+  class DoubleProc : public tkrzw::DBM::RecordProcessor {
+   public:
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      new_value_ = std::string(value) + std::string(value);
+      return new_value_;
+    }
+    std::string_view ProcessEmpty(std::string_view key) override {
+      new_value_ = std::string(key);
+      return new_value_;
+    }
+   private:
+    std::string new_value_;
+  };
+  DoubleProc double_proc;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Process("zero", &double_proc, true));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ("zero", dbm->GetSimple("zero"));
+  EXPECT_EQ("zero", ulog_dbm.GetSimple("zero"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->ProcessEach(&double_proc, true));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  if (is_skip) {
+    EXPECT_EQ("zero", dbm->GetSimple("zero"));
+  } else  {
+    EXPECT_EQ("zerozero", dbm->GetSimple("zero"));
+  }
+  EXPECT_EQ("zerozero", ulog_dbm.GetSimple("zero"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->ProcessMulti({{"zero", &double_proc}}, true));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->ProcessMulti({{"one", &double_proc}}, true));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  if (is_skip) {
+    EXPECT_EQ("zero", dbm->GetSimple("zero"));
+    EXPECT_EQ("zerozero", ulog_dbm.GetSimple("zero"));
+  } else  {
+    EXPECT_EQ("zerozerozerozero", dbm->GetSimple("zero"));
+    EXPECT_EQ("zerozerozerozero", ulog_dbm.GetSimple("zero"));
+  }
+  EXPECT_EQ("one", dbm->GetSimple("one"));
+  EXPECT_EQ("one", ulog_dbm.GetSimple("one"));
+  class RemoveProc : public tkrzw::DBM::RecordProcessor {
+   public:
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      return REMOVE;
+    }
+  };
+  RemoveProc remove_proc;
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->ProcessEach(&remove_proc, true));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ(0, dbm->CountSimple());
+  EXPECT_EQ(0, ulog_dbm.CountSimple());
+  tkrzw::DBMUpdateLoggerStrDeque ulog_sq(" ");
+  dbm->SetUpdateLogger(&ulog_sq);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Clear());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("zero", "null"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->PopFirst());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("one", "first"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Set("two", "second"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Append("three", "3", ":"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Synchronize(false));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Append("three", "3", ":"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm->Remove("two"));
+  EXPECT_EQ(8, ulog_sq.GetSize());
+  std::string text;
+  EXPECT_TRUE(ulog_sq.PopFront(&text));
+  EXPECT_EQ("CLEAR", text);
+  EXPECT_TRUE(ulog_sq.PopFront(&text));
+  EXPECT_EQ("SET zero null", text);
+  EXPECT_TRUE(ulog_sq.PopFront(&text));
+  EXPECT_EQ("REMOVE zero", text);
+  EXPECT_TRUE(ulog_sq.PopFront(&text));
+  EXPECT_EQ("SET one first", text);
+  EXPECT_TRUE(ulog_sq.PopFront(&text));
+  EXPECT_EQ("SET two second", text);
+  EXPECT_TRUE(ulog_sq.PopFront(&text));
+  EXPECT_EQ("SET three 3", text);
+  EXPECT_TRUE(ulog_sq.PopFront(&text));
+  EXPECT_EQ("SET three 3:3", text);
+  EXPECT_TRUE(ulog_sq.PopFront(&text));
+  EXPECT_EQ("REMOVE two", text);
 }
 
 // END OF FILE

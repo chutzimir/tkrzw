@@ -310,11 +310,23 @@ TEST(StrUtilTest, StrSplit) {
 TEST(StrUtilTest, StrUpperCase) {
   EXPECT_EQ("[I LOVE YOU.]", tkrzw::StrUpperCase("[i love you.]"));
   EXPECT_EQ("AあいうえおZ", tkrzw::StrUpperCase("aあいうえおz"));
+  std::string str = "[i love you.]";
+  tkrzw::StrUpperCase(&str);
+  EXPECT_EQ("[I LOVE YOU.]", str);
+  str = "aあいうえおz";
+  tkrzw::StrUpperCase(&str);
+  EXPECT_EQ("AあいうえおZ", str);
 }
 
 TEST(StrUtilTest, StrLowerCase) {
   EXPECT_EQ("[i love you.]", tkrzw::StrLowerCase("[I LOVE YOU.]"));
   EXPECT_EQ("aあいうえおz", tkrzw::StrLowerCase("AあいうえおZ"));
+  std::string str = "[I LOVE YOU.]";
+  tkrzw::StrLowerCase(&str);
+  EXPECT_EQ("[i love you.]", str);
+  str = "AあいうえおZ";
+  tkrzw::StrLowerCase(&str);
+  EXPECT_EQ("aあいうえおz", str);
 }
 
 TEST(StrUtilTest, StrReplace) {
@@ -328,6 +340,21 @@ TEST(StrUtilTest, StrReplace) {
   EXPECT_EQ("abcabc", tkrzw::StrReplace("abcabc", "abcdefg", "x"));
   EXPECT_EQ("abcabc", tkrzw::StrReplace("abcabc", "", "x"));
   EXPECT_EQ("あいxえお", tkrzw::StrReplace("あいうえお", "う", "x"));
+}
+
+TEST(StrUtilTest, StrReplaceCharacters) {
+  std::string str;
+  tkrzw::StrReplaceCharacters(&str, "", "");
+  EXPECT_EQ("", str);
+  str = "abcde";
+  tkrzw::StrReplaceCharacters(&str, "bcd", "BCD");
+  EXPECT_EQ("aBCDe", str);
+  str = "abcde";
+  tkrzw::StrReplaceCharacters(&str, "bcd", "BD");
+  EXPECT_EQ("aBDe", str);
+  str = "あAいBうCえDお";
+  tkrzw::StrReplaceCharacters(&str, "ABCD", "ab");
+  EXPECT_EQ("あaいbうえお", str);
 }
 
 TEST(StrUtilTest, StrContains) {
@@ -401,7 +428,7 @@ TEST_P(StrSearchStaticTest, StrSearchStatic) {
   EXPECT_EQ(-1, search("AB", "ABC"));
 }
 
-INSTANTIATE_TEST_CASE_P(StrSearchStatic, StrSearchStaticTest, Values(
+INSTANTIATE_TEST_SUITE_P(StrSearchStatic, StrSearchStaticTest, Values(
     tkrzw::StrSearch, tkrzw::StrSearchDoubleLoop, tkrzw::StrSearchMemchr,
     tkrzw::StrSearchMemmem, tkrzw::StrSearchKMP, tkrzw::StrSearchBM,
     tkrzw::StrSearchRK, tkrzw::StrSearchZ));
@@ -434,7 +461,7 @@ TEST_P(StrSearchRandomTest, StrSearchRandom) {
   }
 }
 
-INSTANTIATE_TEST_CASE_P(StrSearchRandom, StrSearchRandomTest, Values(
+INSTANTIATE_TEST_SUITE_P(StrSearchRandom, StrSearchRandomTest, Values(
     tkrzw::StrSearchDoubleLoop, tkrzw::StrSearchMemchr,
     tkrzw::StrSearchMemmem, tkrzw::StrSearchKMP, tkrzw::StrSearchBM,
     tkrzw::StrSearchRK, tkrzw::StrSearchZ));
@@ -461,7 +488,7 @@ TEST_P(StrSearchWholeStaticTest, StrSearchWholeStatic) {
   EXPECT_THAT(search("aabbaaaaaa", "aa", 3), ElementsAre(0, 4, 5));
 }
 
-INSTANTIATE_TEST_CASE_P(StrSearchWholeStatic, StrSearchWholeStaticTest, Values(
+INSTANTIATE_TEST_SUITE_P(StrSearchWholeStatic, StrSearchWholeStaticTest, Values(
     tkrzw::StrSearchWhole,
     tkrzw::StrSearchWholeKMP, tkrzw::StrSearchWholeBM, tkrzw::StrSearchWholeRK));
 
@@ -493,7 +520,7 @@ TEST_P(StrSearchWholeRandomTest, StrSearchWholeRandom) {
   }
 }
 
-INSTANTIATE_TEST_CASE_P(StrSearchWholeRandom, StrSearchWholeRandomTest, Values(
+INSTANTIATE_TEST_SUITE_P(StrSearchWholeRandom, StrSearchWholeRandomTest, Values(
     tkrzw::StrSearchWholeKMP, tkrzw::StrSearchWholeBM,tkrzw::StrSearchWholeRK));
 
 class StrSearchBatchStaticTest : public TestWithParam<
@@ -544,7 +571,7 @@ TEST_P(StrSearchBatchStaticTest, StrSearchBatchStatic) {
   }
 }
 
-INSTANTIATE_TEST_CASE_P(StrSearchBatchStatic, StrSearchBatchStaticTest, Values(
+INSTANTIATE_TEST_SUITE_P(StrSearchBatchStatic, StrSearchBatchStaticTest, Values(
     tkrzw::StrSearchBatch,
     tkrzw::StrSearchBatchKMP, tkrzw::StrSearchBatchBM, tkrzw::StrSearchBatchRK));
 
@@ -583,7 +610,7 @@ TEST_P(StrSearchBatchRandomTest, StrSearchBatchRandom) {
   }
 }
 
-INSTANTIATE_TEST_CASE_P(StrSearchBatchRandom, StrSearchBatchRandomTest, Values(
+INSTANTIATE_TEST_SUITE_P(StrSearchBatchRandom, StrSearchBatchRandomTest, Values(
     tkrzw::StrSearchBatchKMP, tkrzw::StrSearchBatchBM, tkrzw::StrSearchBatchRK));
 
 TEST(StrUtilTest, StrStripSpace) {
@@ -600,6 +627,12 @@ TEST(StrUtilTest, StrStripLine) {
   EXPECT_EQ("ABC", tkrzw::StrStripLine("ABC\r"));
   EXPECT_EQ(" ABC ", tkrzw::StrStripLine(" ABC \r"));
   EXPECT_EQ("", tkrzw::StrStripLine("\n\r"));
+  std::string str(" hello \r\n\r\n");
+  tkrzw::StrStripLine(&str);
+  EXPECT_EQ(" hello ", str);
+  str = "\r\n";
+  tkrzw::StrStripLine(&str);
+  EXPECT_EQ("", str);
 }
 
 TEST(StrUtilTest, StrSqueezeAndStripSpace) {
@@ -760,7 +793,7 @@ TEST(StrUtilTest, StrReplaceRegex) {
 }
 
 TEST(StrUtilTest, ConvertUTF8AndUCS4) {
-  for (const std::string& utf : {"", "abc", "αβγ", "あいう"}) {
+  for (const std::string utf : {"", "abc", "αβγ", "あいう"}) {
     const std::vector<uint32_t>& ucs = tkrzw::ConvertUTF8ToUCS4(utf);
     const std::string& utf_restored = tkrzw::ConvertUCS4ToUTF8(ucs);
     EXPECT_EQ(utf, utf_restored);
@@ -777,7 +810,7 @@ TEST(StrUtilTest, ConvertUTF8AndUCS4) {
 }
 
 TEST(StrUtilTest, ConvertUTF8AndWide) {
-  for (const std::string& utf : {"", "abc", "αβγ", "あいう"}) {
+  for (const std::string utf : {"", "abc", "αβγ", "あいう"}) {
     const std::wstring wstr = tkrzw::ConvertUTF8ToWide(utf);
     const std::string& utf_restored = tkrzw::ConvertWideToUTF8(wstr);
     EXPECT_EQ(utf, utf_restored);
@@ -876,7 +909,10 @@ TEST(StrUtilTest, MakeStrVectorFromViews) {
   const std::vector<std::string>& values = tkrzw::MakeStrVectorFromViews(views);
   EXPECT_THAT(values, ElementsAreArray(views));
   const std::vector<std::string_view>& restored = tkrzw::MakeStrViewVectorFromValues(values);
-  EXPECT_THAT(restored, ElementsAreArray(values));
+  ASSERT_EQ(values.size(), restored.size());
+  for (size_t i = 0; i < restored.size(); i++) {
+    EXPECT_EQ(values[i], restored[i]);
+  }
 }
 
 TEST(StrUtilTest, SerializeStrMap) {

@@ -154,20 +154,34 @@ std::string GetPathToTemporaryDirectory();
 Status WriteFile(const std::string& path, std::string_view content);
 
 /**
+ * Writes a file with a content, in an atomic manner by file renaming.
+ * @param path The path of the file to write.
+ * @param content The content.
+ * @param tmp_path The path of the temporary file which is renamed to the above path.  If it is
+ * empty, a string made of the original path and the extension ".tmp" is used.
+ * @return The result status.
+ */
+Status WriteFileAtomic(const std::string& path, std::string_view content,
+                       const std::string& tmp_path = "");
+
+/**
  * Reads the content from a file.
  * @param path The path of the file to make.
  * @param content The pointer to a string object to contain the content.
+ * @param max_size The maximum size in bytes to read.
  * @return The result status.
  */
-Status ReadFile(const std::string& path, std::string* content);
+Status ReadFile(const std::string& path, std::string* content, int64_t max_size = INT32MAX);
 
 /**
  * Reads the content from a file, in a simple way.
  * @param path The path of the file to make.
  * @param default_value The value to be returned on failure.
+ * @param max_size The maximum size in bytes to read.
  * @return The content of the file on success, or the default value on failure.
  */
-std::string ReadFileSimple(const std::string& path, std::string_view default_value = "");
+std::string ReadFileSimple(const std::string& path, std::string_view default_value = "",
+                           int64_t max_size = INT32MAX);
 
 /**
  * Truncates a file.
@@ -226,6 +240,13 @@ Status MakeDirectory(const std::string& path, bool recursive = false);
  * @return The result status.
  */
 Status RemoveDirectory(const std::string& path, bool recursive = false);
+
+/**
+ * Synchronizes a file or a directory.
+ * @param path The path of the file or the directory.
+ * @return The result status.
+ */
+Status SynchronizeFile(const std::string& path);
 
 /**
  * Temporary directory whose life duration is bound with the object.
@@ -467,8 +488,15 @@ class FileReader {
  */
 class FlatRecord final {
  public:
-  /** The magic number of the record. */
-  static constexpr uint8_t RECORD_MAGIC = 0xFF;
+  /**
+   * Enumeration of record types.
+   */
+  enum RecordType : int32_t {
+    /** For normal records. */
+    RECORD_NORMAL = 0,
+    /** For metadata records. */
+    RECORD_METADATA = 1,
+  };
 
   /**
    * Constructor.
@@ -492,7 +520,13 @@ class FlatRecord final {
    * Gets the data.
    * @return The data.
    */
-  std::string_view GetData();
+  std::string_view GetData() const;
+
+  /**
+   * Gets the record type.
+   * @return The record type.
+   */
+  RecordType GetRecordType() const;
 
   /**
    * Gets the offset of the record.
@@ -509,11 +543,17 @@ class FlatRecord final {
   /**
    * Writes the record in the file.
    * @param data The record data.
+   * @param rec_type The record type.
    * @return The result status.
    */
-  Status Write(std::string_view data);
+  Status Write(std::string_view data, RecordType rec_type = RECORD_NORMAL);
 
  private:
+  friend class FlatRecordReader;
+  /** The magic number of the normal record. */
+  static constexpr uint8_t RECORD_MAGIC_NORMAL = 0xFF;
+  /** The magic number of the metadata. */
+  static constexpr uint8_t RECORD_MAGIC_METADATA = 0xFE;
   /** The size of the stack buffer to read the record. */
   static constexpr size_t READ_BUFFER_SIZE = 48;
   /** The size of the stack buffer to write the record. */
@@ -532,6 +572,8 @@ class FlatRecord final {
   size_t data_size_;
   /** The buffer for the body data. */
   char* body_buf_;
+  /** The record type. */
+  RecordType rec_type_;
 };
 
 /**
@@ -559,9 +601,11 @@ class FlatRecordReader {
    * Reads a record.
    * @param str The pointer to a string_view object which stores the result.  The region is
    * available until this method is called again or this object is deleted.
+   * @param rec_type The pointer to a variable into which the record type is assigned.  If it
+   * is nullptr, it is ignored.
    * @return The result status.  NOT_FOUND_ERROR is returned at the end of file.
    */
-  Status Read(std::string_view* str);
+  Status Read(std::string_view* str, FlatRecord::RecordType* rec_type = nullptr);
 
  private:
   /** The file object, unowned. */

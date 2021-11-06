@@ -29,10 +29,10 @@
 
 namespace tkrzw {
 
-constexpr int32_t MAX_LEAF_NODE_RECORDS = 256;
-constexpr int32_t MAX_INNER_NODE_BRANCHES = 256;
-constexpr int32_t TREE_LEVEL_MAX = 20;
-constexpr int32_t ITER_BUFFER_SIZE = 128;
+static constexpr int32_t MAX_LEAF_NODE_RECORDS = 256;
+static constexpr int32_t MAX_INNER_NODE_BRANCHES = 256;
+static constexpr int32_t TREE_LEVEL_MAX = 20;
+static constexpr int32_t ITER_BUFFER_SIZE = 128;
 
 struct BabyRecord final {
   int32_t key_size;
@@ -127,10 +127,12 @@ class BabyDBMImpl final {
   Status ProcessMulti(
       const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
       bool writable);
+  Status ProcessFirst(DBM::RecordProcessor* proc, bool writable);
   Status ProcessEach(DBM::RecordProcessor* proc, bool writable);
   Status Count(int64_t* count);
   Status GetFileSize(int64_t* size);
   Status GetFilePath(std::string* path);
+  Status GetTimestamp(double* timestamp);
   Status Clear();
   Status Rebuild(int64_t num_buckets);
   Status ShouldBeRebuilt(bool* tobe);
@@ -139,6 +141,9 @@ class BabyDBMImpl final {
   bool IsOpen();
   bool IsWritable();
   std::unique_ptr<DBM> MakeDBM();
+  DBM::UpdateLogger* GetUpdateLogger();
+  void SetUpdateLogger(DBM::UpdateLogger* update_logger);
+  File* GetInternalFile() const;
   KeyComparator GetKeyComparator();
 
  private:
@@ -165,7 +170,9 @@ class BabyDBMImpl final {
   std::unique_ptr<File> file_;
   bool open_;
   bool writable_;
+  int32_t open_options_;
   std::string path_;
+  double timestamp_;
   KeyComparator key_comparator_;
   BabyRecordComparator record_comp_;
   BabyLinkComparator link_comp_;
@@ -175,6 +182,7 @@ class BabyDBMImpl final {
   BabyLeafNode* first_node_;
   BabyLeafNode* last_node_;
   AtomicSet<std::pair<BabyLeafNode*, std::string>> reorg_nodes_;
+  DBM::UpdateLogger* update_logger_;
   SpinSharedMutex mutex_;
 };
 
@@ -335,13 +343,14 @@ BabyLinkOnStack::~BabyLinkOnStack() {
 }
 
 BabyDBMImpl::BabyDBMImpl(std::unique_ptr<File> file, KeyComparator key_comparator)
-    : iterators_(), file_(std::move(file)), open_(false), writable_(false), path_(),
+    : iterators_(), file_(std::move(file)),
+      open_(false), writable_(false), open_options_(0), path_(), timestamp_(0),
       key_comparator_(key_comparator),
       record_comp_(BabyRecordComparator(key_comparator)),
       link_comp_(BabyLinkComparator(key_comparator)),
       num_records_(0), tree_level_(0),
       root_node_(nullptr), first_node_(nullptr), last_node_(nullptr),
-      reorg_nodes_(),
+      reorg_nodes_(), update_logger_(nullptr),
       mutex_() {
   InitializeNodes();
   num_records_.store(0);
@@ -367,6 +376,9 @@ Status BabyDBMImpl::Open(const std::string& path, bool writable, int32_t options
   if (status != Status::SUCCESS) {
     return status;
   }
+  if (file_->GetSizeSimple() < 1) {
+    timestamp_ = GetWallTime();
+  }
   status = ImportRecords();
   if (status != Status::SUCCESS) {
     file_->Close();
@@ -374,6 +386,7 @@ Status BabyDBMImpl::Open(const std::string& path, bool writable, int32_t options
   }
   open_ = true;
   writable_ = writable;
+  open_options_ = options;
   path_ = norm_path;
   return Status(Status::SUCCESS);
 }
@@ -396,7 +409,9 @@ Status BabyDBMImpl::Close() {
   num_records_.store(0);
   open_ = false;
   writable_ = false;
+  open_options_ = 0;
   path_.clear();
+  timestamp_ = 0;
   return status;
 }
 
@@ -467,6 +482,30 @@ Status BabyDBMImpl::ProcessMulti(
   return Status(Status::SUCCESS);
 }
 
+Status BabyDBMImpl::ProcessFirst(DBM::RecordProcessor* proc, bool writable) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  BabyLeafNode* leaf_node = first_node_;
+  while (leaf_node != nullptr) {
+    if (writable) {
+      std::lock_guard<SpinSharedMutex> page_lock(leaf_node->mutex);
+      if (!leaf_node->records.empty()) {
+        const std::string key(leaf_node->records.front()->GetKey());
+        ProcessImpl(leaf_node, key, proc, true);
+        return Status(Status::SUCCESS);
+      }
+    } else {
+      std::shared_lock<SpinSharedMutex> page_lock(leaf_node->mutex);
+      if (!leaf_node->records.empty()) {
+        const std::string key(leaf_node->records.front()->GetKey());
+        ProcessImpl(leaf_node, key, proc, true);
+        return Status(Status::SUCCESS);
+      }
+    }
+    leaf_node = leaf_node->next;
+  }
+  return Status(Status::NOT_FOUND_ERROR);
+}
+
 Status BabyDBMImpl::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
   std::shared_lock<SpinSharedMutex> lock(mutex_);
   proc->ProcessEmpty(DBM::RecordProcessor::NOOP);
@@ -518,8 +557,20 @@ Status BabyDBMImpl::GetFilePath(std::string* path) {
   return Status(Status::SUCCESS);
 }
 
+Status BabyDBMImpl::GetTimestamp(double* timestamp) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  *timestamp = timestamp_;
+  return Status(Status::SUCCESS);
+}
+
 Status BabyDBMImpl::Clear() {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
+  if (update_logger_ != nullptr) {
+    update_logger_->WriteClear();
+  }
   for (auto* iterator : iterators_) {
     iterator->ClearPosition();
   }
@@ -532,6 +583,9 @@ Status BabyDBMImpl::Clear() {
 Status BabyDBMImpl::Synchronize(bool hard, DBM::FileProcessor* proc) {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
   Status status(Status::SUCCESS);
+  if (writable_ && update_logger_ != nullptr) {
+    status |= update_logger_->Synchronize(hard);
+  }
   if (open_ && writable_) {
     status |= ExportRecords();
     status |= file_->Synchronize(hard);
@@ -551,6 +605,7 @@ std::vector<std::pair<std::string, std::string>> BabyDBMImpl::Inspect() {
   Add("class", "BabyDBM");
   if (open_) {
     Add("path", path_);
+    Add("timestamp", SPrintF("%.6f", timestamp_));
   }
   Add("num_records", ToString(num_records_.load()));
   Add("tree_level", ToString(tree_level_));
@@ -570,6 +625,20 @@ bool BabyDBMImpl::IsWritable() {
 std::unique_ptr<DBM> BabyDBMImpl::MakeDBM() {
   std::shared_lock<SpinSharedMutex> lock(mutex_);
   return std::make_unique<BabyDBM>(file_->MakeFile());
+}
+
+DBM::UpdateLogger* BabyDBMImpl::GetUpdateLogger() {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  return update_logger_;
+}
+
+void BabyDBMImpl::SetUpdateLogger(DBM::UpdateLogger* update_logger) {
+  std::lock_guard<SpinSharedMutex> lock(mutex_);
+  update_logger_ = update_logger;
+}
+
+File* BabyDBMImpl::GetInternalFile() const {
+  return file_.get();
 }
 
 KeyComparator BabyDBMImpl::GetKeyComparator() {
@@ -682,6 +751,7 @@ void BabyDBMImpl::DivideNodes(BabyLeafNode* leaf_node, const std::string& node_k
   auto mid = records.begin() + records.size() / 2;
   auto it = mid;
   auto& new_records = new_leaf_node->records;
+  new_records.reserve(records.end() - it);
   while (it != records.end()) {
     BabyRecord* rec = *it;
     new_records.emplace_back(rec);
@@ -699,6 +769,7 @@ void BabyDBMImpl::DivideNodes(BabyLeafNode* leaf_node, const std::string& node_k
     }
   }
   records.erase(mid, records.end());
+  records.shrink_to_fit();
   void* heir = leaf_node;
   void* child = new_leaf_node;
   std::string new_node_key(new_leaf_node->records.front()->GetKey());
@@ -721,6 +792,7 @@ void BabyDBMImpl::DivideNodes(BabyLeafNode* leaf_node, const std::string& node_k
     BabyInnerNode* new_inner_node = new BabyInnerNode(link->GetChild());
     new_node_key = std::string(link->GetKey());
     auto link_it = mid + 1;
+    new_inner_node->links.reserve(links.end() - link_it);
     while (link_it != links.end()) {
       link = *link_it;
       AddLinkToInnerNode(new_inner_node, link->GetChild(), link->GetKey());
@@ -731,6 +803,7 @@ void BabyDBMImpl::DivideNodes(BabyLeafNode* leaf_node, const std::string& node_k
       FreeBabyLink(links.back());
       links.pop_back();
     }
+    links.shrink_to_fit();
     heir = inner_node;
     child = new_inner_node;
   }
@@ -918,21 +991,37 @@ Status BabyDBMImpl::ImportRecords() {
   std::string key_store;
   while (true) {
     std::string_view key;
-    Status status = reader.Read(&key);
+    FlatRecord::RecordType rec_type;
+    Status status = reader.Read(&key, &rec_type);
     if (status != Status::SUCCESS) {
       if (status != Status::NOT_FOUND_ERROR) {
         return status;
       }
       break;
     }
+    if (rec_type != FlatRecord::RECORD_NORMAL) {
+      if (rec_type == FlatRecord::RECORD_METADATA) {
+        const auto& meta = DeserializeStrMap(key);
+        if (StrContains(SearchMap(meta, "class", ""), "DBM")) {
+          const auto& tsexpr = SearchMap(meta, "timestamp", "");
+          if (!tsexpr.empty()) {
+            timestamp_ = StrToDouble(tsexpr);
+          }
+        }
+      }
+      continue;
+    }
     key_store = key;
     std::string_view value;
-    status = reader.Read(&value);
+    status = reader.Read(&value, &rec_type);
     if (status != Status::SUCCESS) {
       if (status != Status::NOT_FOUND_ERROR) {
         return status;
       }
       return Status(Status::BROKEN_DATA_ERROR, "odd number of records");
+    }
+    if (rec_type != FlatRecord::RECORD_NORMAL) {
+      return Status(Status::BROKEN_DATA_ERROR, "invalid metadata position");
     }
     DBM::RecordProcessorSet setter(&status, value, true, nullptr);
     BabyLeafNode* leaf_node = SearchTree(key_store);
@@ -943,27 +1032,41 @@ Status BabyDBMImpl::ImportRecords() {
 }
 
 Status BabyDBMImpl::ExportRecords() {
-  Status status = file_->Truncate(0);
+  Status status = file_->Close();
   if (status != Status::SUCCESS) {
     return status;
   }
+  const std::string export_path = path_ + ".tmp.export";
+  const int32_t export_options = File::OPEN_TRUNCATE | (open_options_ & File::OPEN_SYNC_HARD);
+  status = file_->Open(export_path, true, export_options);
+  if (status != Status::SUCCESS) {
+    file_->Open(path_, true, open_options_ & ~File::OPEN_TRUNCATE);
+    return status;
+  }
   FlatRecord flat_rec(file_.get());
+  std::map<std::string, std::string> meta;
+  meta["class"] = "BabyDBM";
+  meta["timestamp"] = SPrintF("%.6f", GetWallTime());
+  meta["num_records"] = ToString(num_records_.load());
+  meta["tree_level"] = ToString(tree_level_);
+  status |= flat_rec.Write(SerializeStrMap(meta), FlatRecord::RECORD_METADATA);
   BabyLeafNode* leaf_node = first_node_;
   while (leaf_node != nullptr) {
     std::shared_lock<SpinSharedMutex> page_lock(leaf_node->mutex);
     for (const auto* rec : leaf_node->records) {
-      status = flat_rec.Write(rec->GetKey());
+      status |= flat_rec.Write(rec->GetKey());
+      status |= flat_rec.Write(rec->GetValue());
       if (status != Status::SUCCESS) {
-        return status;
-      }
-      status = flat_rec.Write(rec->GetValue());
-      if (status != Status::SUCCESS) {
-        return status;
+        break;
       }
     }
     leaf_node = leaf_node->next;
   }
-  return Status(Status::SUCCESS);
+  status |= file_->Close();
+  status |= RenameFile(export_path, path_);
+  RemoveFile(export_path);
+  status |= file_->Open(path_, true, open_options_ & ~File::OPEN_TRUNCATE);
+  return status;
 }
 
 void BabyDBMImpl::ProcessImpl(
@@ -976,6 +1079,13 @@ void BabyDBMImpl::ProcessImpl(
     BabyRecord* rec = *it;
     const std::string_view new_value = proc->ProcessFull(rec->GetKey(), rec->GetValue());
     if (new_value.data() != DBM::RecordProcessor::NOOP.data() && writable) {
+      if (update_logger_ != nullptr) {
+        if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+          update_logger_->WriteRemove(key);
+        } else {
+          update_logger_->WriteSet(key, new_value);
+        }
+      }
       if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
         node->records.erase(it);
         if (CheckLeafNodeToMerge(node)) {
@@ -992,6 +1102,9 @@ void BabyDBMImpl::ProcessImpl(
     if (new_value.data() != DBM::RecordProcessor::NOOP.data() &&
         new_value.data() != DBM::RecordProcessor::REMOVE.data() &&
         writable) {
+      if (update_logger_ != nullptr) {
+        update_logger_->WriteSet(key, new_value);
+      }
       BabyRecord* new_rec = CreateBabyRecord(key, new_value);
       node->records.insert(it, new_rec);
       num_records_.fetch_add(1);
@@ -1011,7 +1124,13 @@ void BabyDBMImpl::AppendImpl(
   if (it != records.end() && !record_comp_(search_rec, *it)) {
     BabyRecord* rec = *it;
     *it = AppendBabyRecord(rec, value, delim);
+    if (update_logger_ != nullptr) {
+      update_logger_->WriteSet(key, (*it)->GetValue());
+    }
   } else {
+    if (update_logger_ != nullptr) {
+      update_logger_->WriteSet(key, value);
+    }
     BabyRecord* new_rec = CreateBabyRecord(key, value);
     node->records.insert(it, new_rec);
     num_records_.fetch_add(1);
@@ -1376,9 +1495,14 @@ Status BabyDBM::Append(std::string_view key, std::string_view value, std::string
 }
 
 Status BabyDBM::ProcessMulti(
-      const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
-      bool writable) {
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
+    bool writable) {
   return impl_->ProcessMulti(key_proc_pairs, writable);
+}
+
+Status BabyDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  assert(proc != nullptr);
+  return impl_->ProcessFirst(proc, writable);
 }
 
 Status BabyDBM::ProcessEach(RecordProcessor* proc, bool writable) {
@@ -1399,6 +1523,11 @@ Status BabyDBM::GetFileSize(int64_t* size) {
 Status BabyDBM::GetFilePath(std::string* path) {
   assert(path != nullptr);
   return impl_->GetFilePath(path);
+}
+
+Status BabyDBM::GetTimestamp(double* timestamp) {
+  assert(timestamp != nullptr);
+  return impl_->GetTimestamp(timestamp);
 }
 
 Status BabyDBM::Clear() {
@@ -1428,6 +1557,18 @@ std::unique_ptr<DBM::Iterator> BabyDBM::MakeIterator() {
 
 std::unique_ptr<DBM> BabyDBM::MakeDBM() const {
   return impl_->MakeDBM();
+}
+
+DBM::UpdateLogger* BabyDBM::GetUpdateLogger() const {
+  return impl_->GetUpdateLogger();
+}
+
+void BabyDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  impl_->SetUpdateLogger(update_logger);
+}
+
+File* BabyDBM::GetInternalFile() const {
+  return impl_->GetInternalFile();
 }
 
 KeyComparator BabyDBM::GetKeyComparator() const {

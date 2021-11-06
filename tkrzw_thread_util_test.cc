@@ -20,6 +20,7 @@
 #include "tkrzw_hash_util.h"
 #include "tkrzw_str_util.h"
 #include "tkrzw_thread_util.h"
+#include "tkrzw_time_util.h"
 
 using namespace testing;
 
@@ -29,10 +30,9 @@ int main(int argc, char** argv) {
   return RUN_ALL_TESTS();
 }
 
-TEST(ThreadUtilTest, GetWallTimeAndSleep) {
+TEST(ThreadUtilTest, SleepThread) {
   const double start_time = tkrzw::GetWallTime();
-  EXPECT_GT(start_time, 0);
-  tkrzw::Sleep(0.001);
+  tkrzw::SleepThread(0.001);
   const double end_time = tkrzw::GetWallTime();
   EXPECT_GT(end_time, start_time);
 }
@@ -606,6 +606,175 @@ TEST(ThreadUtilTest, TaskQueueFuture) {
   EXPECT_EQ(0, queue.GetSize());
   queue.Stop(0.0);
   EXPECT_EQ(num_tasks, count.load());
+}
+
+TEST(ThreadUtilTest, WaitCounter) {
+  tkrzw::WaitCounter wc1;
+  EXPECT_EQ(0, wc1.Get());
+  wc1.Add(2);
+  EXPECT_EQ(2, wc1.Get());
+  EXPECT_FALSE(wc1.Wait(0));
+  wc1.Done(2);
+  EXPECT_TRUE(wc1.Wait(-1));
+  EXPECT_TRUE(wc1.Wait(0));
+  EXPECT_TRUE(wc1.Wait(0.00001));
+  constexpr int32_t num_threads = 10;
+  constexpr int32_t num_loops = 10000;
+  tkrzw::WaitCounter wc2(num_threads);
+  std::atomic_int32_t count(0);
+  auto task = [&]() {
+                for (int32_t i = 0; i < num_loops; i++) {
+                  std::this_thread::yield();
+                  count.fetch_add(1);
+                }
+                wc2.Done();
+              };
+  std::vector<std::thread> threads;
+  for (int32_t i = 0; i < num_threads; i++) {
+    threads.emplace_back(std::thread(task));
+  }
+  wc2.Wait(3);
+  EXPECT_EQ(0, wc2.Get());
+  EXPECT_EQ(num_threads * num_loops, count.load());
+  for (auto& thread : threads) {
+    thread.join();
+  }
+}
+
+TEST(ThreadUtilTest, SignalBroker) {
+  constexpr int32_t num_threads = 10;
+  constexpr int32_t num_loops = 1000;
+  tkrzw::WaitCounter wc(num_threads);
+  tkrzw::SignalBroker broker;
+  auto task = [&](int32_t id) {
+                for (int32_t i = 0; i < num_loops; i++) {
+                  tkrzw::SignalBroker::Waiter waiter(&broker);
+                  if (i % 2 == 0) {
+                    EXPECT_TRUE(waiter.Wait());
+                  } else {
+                    while (!waiter.Wait(0.00001)) {
+                    }
+                  }
+                  if ((id + i) % 3 == 0) {
+                    std::this_thread::yield();
+                  }
+                }
+                wc.Done();
+              };
+  std::vector<std::thread> threads;
+  for (int32_t i = 0; i < num_threads; i++) {
+    threads.emplace_back(std::thread(task, i));
+  }
+  int32_t count = 0;
+  while (!wc.Wait(0)) {
+    for (int32_t i = 0; i < num_threads; i++) {
+      if (broker.Send(i % 10 > 0)) {
+        count++;
+      }
+      if ((count + i) % 3 == 0) {
+        std::this_thread::yield();
+      }
+    }
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+}
+
+TEST(ThreadUtilTest, KeySignalBroker) {
+  constexpr int32_t num_threads = 10;
+  constexpr int32_t num_loops = 1000;
+  tkrzw::WaitCounter wc(num_threads);
+  tkrzw::KeySignalBroker<int32_t> broker;
+  auto task = [&](int32_t id) {
+                for (int32_t i = 0; i < num_loops; i++) {
+                  tkrzw::KeySignalBroker<int32_t>::Waiter waiter(&broker, id);
+                  if (i % 2 == 0) {
+                    EXPECT_TRUE(waiter.Wait());
+                  } else {
+                    while (!waiter.Wait(0.00001)) {
+                    }
+                  }
+                  if ((id + i) % 3 == 0) {
+                    std::this_thread::yield();
+                  }
+                }
+                wc.Done();
+              };
+  std::vector<std::thread> threads;
+  for (int32_t i = 0; i < num_threads; i++) {
+    threads.emplace_back(std::thread(task, i));
+  }
+  int32_t count = 0;
+  while (!wc.Wait(0)) {
+    for (int32_t i = 0; i < num_threads; i++) {
+      if (broker.Send(i, i % 10 > 0)) {
+        count++;
+      }
+      if ((count + i) % 3 == 0) {
+        std::this_thread::yield();
+      }
+    }
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  EXPECT_EQ(num_threads * num_loops, count);
+}
+
+TEST(ThreadUtilTest, SlottedKeySignalBroker) {
+  constexpr int32_t num_threads = 10;
+  constexpr int32_t num_loops = 1000;
+  tkrzw::WaitCounter wc(num_threads);
+  tkrzw::SlottedKeySignalBroker<int32_t> broker(4);
+  auto task = [&](int32_t id) {
+                for (int32_t i = 0; i < num_loops; i++) {
+                  tkrzw::SlottedKeySignalBroker<int32_t>::Waiter waiter(&broker, id);
+                  if (i % 2 == 0) {
+                    EXPECT_TRUE(waiter.Wait());
+                  } else {
+                    while (!waiter.Wait(0.00001)) {
+                    }
+                  }
+                  if ((id + i) % 3 == 0) {
+                    std::this_thread::yield();
+                  }
+                }
+                wc.Done();
+              };
+  std::vector<std::thread> threads;
+  for (int32_t i = 0; i < num_threads; i++) {
+    threads.emplace_back(std::thread(task, i));
+  }
+  int32_t count = 0;
+  while (!wc.Wait(0)) {
+    for (int32_t i = 0; i < num_threads; i++) {
+      if (broker.Send(i)) {
+        count++;
+      }
+      if ((count + i) % 3 == 0) {
+        std::this_thread::yield();
+      }
+    }
+  }
+  for (auto& thread : threads) {
+    thread.join();
+  }
+  EXPECT_EQ(num_threads * num_loops, count);
+}
+
+TEST(ThreadUtilTest, ScopedCounter) {
+  std::atomic_int32_t count(0);
+  {
+    tkrzw::ScopedCounter sc(&count);
+    EXPECT_EQ(1, count.load());
+  }
+  EXPECT_EQ(0, count.load());
+  {
+    tkrzw::ScopedCounter sc(&count, 10);
+    EXPECT_EQ(10, count.load());
+  }
+  EXPECT_EQ(0, count.load());
 }
 
 // END OF FILE

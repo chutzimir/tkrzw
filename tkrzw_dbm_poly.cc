@@ -22,6 +22,7 @@
 #include "tkrzw_dbm_std.h"
 #include "tkrzw_dbm_tiny.h"
 #include "tkrzw_dbm_tree.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_file_mmap.h"
 #include "tkrzw_file_poly.h"
@@ -62,7 +63,7 @@ class NoopIterator final : public DBM::Iterator {
   }
 };
 
-std::string GuessClassNameFromPath(const std::string& path) {
+static std::string GuessClassNameFromPath(const std::string& path) {
   const std::string base = StrLowerCase(PathToBaseName(path));
   std::string ext = PathToExtension(base);
   const size_t sym_pos = ext.find("-");
@@ -89,7 +90,7 @@ std::string GuessClassNameFromPath(const std::string& path) {
   return "";
 }
 
-KeyComparator GetKeyComparatorByName(const std::string& comp_name) {
+static KeyComparator GetKeyComparatorByName(const std::string& comp_name) {
   const std::string lower_name = StrLowerCase(comp_name);
   if (lower_name == "lexicalkeycomparator" || lower_name == "lexical") {
     return LexicalKeyComparator;
@@ -124,7 +125,7 @@ KeyComparator GetKeyComparatorByName(const std::string& comp_name) {
   return nullptr;
 }
 
-SkipDBM::ReducerType GetReducerByName(const std::string& func_name) {
+static SkipDBM::ReducerType GetReducerByName(const std::string& func_name) {
   const std::string lower_name = StrLowerCase(func_name);
   if (lower_name == "reduceremove" || func_name == "remove") {
     return SkipDBM::ReduceRemove;
@@ -151,8 +152,8 @@ SkipDBM::ReducerType GetReducerByName(const std::string& func_name) {
   return nullptr;
 }
 
-void SetHashTuningParams(std::map<std::string, std::string>* params,
-                         HashDBM::TuningParameters* tuning_params) {
+static void SetHashTuningParams(
+    std::map<std::string, std::string>* params, HashDBM::TuningParameters* tuning_params) {
   const std::string update_mode = StrLowerCase(SearchMap(*params, "update_mode", ""));
   if (update_mode == "update_in_place" || update_mode == "in_place") {
     tuning_params->update_mode = HashDBM::UPDATE_IN_PLACE;
@@ -198,20 +199,38 @@ void SetHashTuningParams(std::map<std::string, std::string>* params,
       record_comp_mode == "lzma" || record_comp_mode == "xz") {
     tuning_params->record_comp_mode = HashDBM::RECORD_COMP_LZMA;
   }
-  tuning_params->offset_width = StrToInt(SearchMap(*params, "offset_width", "-1"));
-  tuning_params->align_pow = StrToInt(SearchMap(*params, "align_pow", "-1"));
-  tuning_params->num_buckets = StrToInt(SearchMap(*params, "num_buckets", "-1"));
-  const std::string restore_mode = StrLowerCase(SearchMap(*params, "restore_mode", ""));
-  if (restore_mode == "restore_sync" || restore_mode == "sync") {
-    tuning_params->restore_mode = HashDBM::RESTORE_SYNC;
+  tuning_params->offset_width = StrToIntMetric(SearchMap(*params, "offset_width", "-1"));
+  tuning_params->align_pow = StrToIntMetric(SearchMap(*params, "align_pow", "-1"));
+  tuning_params->num_buckets = StrToIntMetric(SearchMap(*params, "num_buckets", "-1"));
+  bool restore_no_shortcut = false;
+  bool restore_with_hardsync = false;
+  for (const auto& expr : StrSplit(SearchMap(*params, "restore_mode", ""), ':')) {
+    const std::string norm_expr = StrLowerCase(StrStripSpace(expr));
+    if (norm_expr == "restore_sync" || norm_expr == "sync") {
+      tuning_params->restore_mode = HashDBM::RESTORE_SYNC;
+    }
+    if (norm_expr == "restore_read_only" || norm_expr == "read_only") {
+      tuning_params->restore_mode = HashDBM::RESTORE_READ_ONLY;
+    }
+    if (norm_expr == "restore_noop" || norm_expr == "noop") {
+      tuning_params->restore_mode = HashDBM::RESTORE_NOOP;
+    }
+    if (norm_expr == "restore_no_shortcuts" || norm_expr == "no_shortcuts") {
+      restore_no_shortcut = true;
+    }
+    if (norm_expr == "restore_with_hardsync" || norm_expr == "with_hardsync") {
+      restore_with_hardsync = true;
+    }
   }
-  if (restore_mode == "restore_read_only" || restore_mode == "read_only") {
-    tuning_params->restore_mode = HashDBM::RESTORE_READ_ONLY;
+  if (restore_no_shortcut) {
+    tuning_params->restore_mode |= HashDBM::RESTORE_NO_SHORTCUTS;
   }
-  tuning_params->fbp_capacity = StrToInt(SearchMap(*params, "fbp_capacity", "-1"));
-  tuning_params->min_read_size = StrToInt(SearchMap(*params, "min_read_size", "-1"));
-  tuning_params->lock_mem_buckets = StrToIntOrBool(SearchMap(*params, "lock_mem_buckets", "-1"));
-  tuning_params->cache_buckets = StrToIntOrBool(SearchMap(*params, "cache_buckets", "-1"));
+  if (restore_with_hardsync) {
+    tuning_params->restore_mode |= HashDBM::RESTORE_WITH_HARDSYNC;
+  }
+  tuning_params->fbp_capacity = StrToIntMetric(SearchMap(*params, "fbp_capacity", "-1"));
+  tuning_params->min_read_size = StrToIntMetric(SearchMap(*params, "min_read_size", "-1"));
+  tuning_params->cache_buckets = StrToBool(SearchMap(*params, "cache_buckets", "false"));
   params->erase("update_mode");
   params->erase("record_crc_mode");
   params->erase("record_comp_mode");
@@ -221,38 +240,58 @@ void SetHashTuningParams(std::map<std::string, std::string>* params,
   params->erase("restore_mode");
   params->erase("fbp_capacity");
   params->erase("min_read_size");
-  params->erase("lock_mem_buckets");
   params->erase("cache_buckets");
 }
 
-void SetTreeTuningParams(std::map<std::string, std::string>* params,
-                         TreeDBM::TuningParameters* tuning_params) {
+static void SetTreeTuningParams(
+    std::map<std::string, std::string>* params, TreeDBM::TuningParameters* tuning_params) {
   SetHashTuningParams(params, tuning_params);
-  tuning_params->max_page_size = StrToInt(SearchMap(*params, "max_page_size", "-1"));
-  tuning_params->max_branches = StrToInt(SearchMap(*params, "max_branches", "-1"));
-  tuning_params->max_cached_pages = StrToInt(SearchMap(*params, "max_cached_pages", "-1"));
-  tuning_params->key_comparator = GetKeyComparatorByName(SearchMap(*params, "key_comparator", ""));
+  tuning_params->max_page_size = StrToIntMetric(SearchMap(*params, "max_page_size", "-1"));
+  tuning_params->max_branches = StrToIntMetric(SearchMap(*params, "max_branches", "-1"));
+  tuning_params->max_cached_pages = StrToIntMetric(SearchMap(*params, "max_cached_pages", "-1"));
+  tuning_params->key_comparator =
+      GetKeyComparatorByName(SearchMap(*params, "key_comparator", ""));
   params->erase("max_page_size");
   params->erase("max_branches");
   params->erase("max_cached_pages");
   params->erase("key_comparator");
 }
 
-void SetSkipTuningParams(std::map<std::string, std::string>* params,
-                         SkipDBM::TuningParameters* tuning_params) {
-  tuning_params->offset_width = StrToInt(SearchMap(*params, "offset_width", "-1"));
-  tuning_params->step_unit = StrToInt(SearchMap(*params, "step_unit", "-1"));
-  tuning_params->max_level = StrToInt(SearchMap(*params, "max_level", "-1"));
-  const std::string restore_mode = StrLowerCase(SearchMap(*params, "update_mode", ""));
-  if (restore_mode == "restore_sync" || restore_mode == "sync") {
-    tuning_params->restore_mode = SkipDBM::RESTORE_SYNC;
+static void SetSkipTuningParams(
+    std::map<std::string, std::string>* params, SkipDBM::TuningParameters* tuning_params) {
+  tuning_params->offset_width = StrToIntMetric(SearchMap(*params, "offset_width", "-1"));
+  tuning_params->step_unit = StrToIntMetric(SearchMap(*params, "step_unit", "-1"));
+  tuning_params->max_level = StrToIntMetric(SearchMap(*params, "max_level", "-1"));
+  bool restore_no_shortcut = false;
+  bool restore_with_hardsync = false;
+  for (const auto& expr : StrSplit(SearchMap(*params, "restore_mode", ""), ':')) {
+    const std::string norm_expr = StrLowerCase(StrStripSpace(expr));
+    if (norm_expr == "restore_sync" || norm_expr == "sync") {
+      tuning_params->restore_mode = SkipDBM::RESTORE_SYNC;
+    }
+    if (norm_expr == "restore_read_only" || norm_expr == "read_only") {
+      tuning_params->restore_mode = SkipDBM::RESTORE_READ_ONLY;
+    }
+    if (norm_expr == "restore_noop" || norm_expr == "noop") {
+      tuning_params->restore_mode = SkipDBM::RESTORE_NOOP;
+    }
+    if (norm_expr == "restore_no_shortcuts" || norm_expr == "no_shortcuts") {
+      restore_no_shortcut = true;
+    }
+    if (norm_expr == "restore_with_hardsync" || norm_expr == "with_hardsync") {
+      restore_with_hardsync = true;
+    }
   }
-  if (restore_mode == "restore_read_only" || restore_mode == "read_only") {
-    tuning_params->restore_mode = SkipDBM::RESTORE_READ_ONLY;
+  if (restore_no_shortcut) {
+    tuning_params->restore_mode |= SkipDBM::RESTORE_NO_SHORTCUTS;
   }
-  tuning_params->sort_mem_size = StrToInt(SearchMap(*params, "sort_mem_size", "-1"));
+  if (restore_with_hardsync) {
+    tuning_params->restore_mode |= SkipDBM::RESTORE_WITH_HARDSYNC;
+  }
+  tuning_params->sort_mem_size = StrToIntMetric(SearchMap(*params, "sort_mem_size", "-1"));
   tuning_params->insert_in_order = StrToBool(SearchMap(*params, "insert_in_order", "false"));
-  tuning_params->max_cached_records = StrToInt(SearchMap(*params, "max_cached_records", "-1"));
+  tuning_params->max_cached_records =
+      StrToIntMetric(SearchMap(*params, "max_cached_records", "-1"));
   params->erase("offset_width");
   params->erase("step_unit");
   params->erase("max_level");
@@ -262,7 +301,27 @@ void SetSkipTuningParams(std::map<std::string, std::string>* params,
   params->erase("max_cached_records");
 }
 
-PolyDBM::PolyDBM() : dbm_(nullptr), open_(false) {}
+static Status MakeOwnedUpdateLogger(
+    std::map<std::string, std::string>* params,
+    std::unique_ptr<MessageQueue>* ulog_mq, std::unique_ptr<DBM::UpdateLogger>* ulog) {
+  Status status(Status::SUCCESS);
+  const std::string prefix = SearchMap(*params, "ulog_prefix", "");
+  const int64_t max_file_size = StrToIntMetric(SearchMap(*params, "ulog_max_file_size", "1Gi"));
+  const int32_t server_id = StrToIntMetric(SearchMap(*params, "ulog_server_id", "0"));
+  const int32_t dbm_index = StrToIntMetric(SearchMap(*params, "ulog_dbm_index", "0"));
+  if (!prefix.empty() && max_file_size > 0) {
+    *ulog_mq = std::make_unique<MessageQueue>();
+    status |= ulog_mq->get()->Open(prefix, max_file_size);
+    *ulog = std::make_unique<DBMUpdateLoggerMQ>(ulog_mq->get(), server_id, dbm_index);
+  }
+  params->erase("ulog_prefix");
+  params->erase("ulog_max_file_size");
+  params->erase("ulog_server_id");
+  params->erase("ulog_dbm_index");
+  return status;
+}
+
+PolyDBM::PolyDBM() : dbm_(nullptr), ulog_mq_(nullptr), ulog_(nullptr), open_(false) {}
 
 PolyDBM::~PolyDBM() {
   if (open_) {
@@ -276,7 +335,14 @@ Status PolyDBM::OpenAdvanced(
   if (dbm_ != nullptr) {
     return Status(Status::PRECONDITION_ERROR, "opened database");
   }
-  std::map<std::string, std::string> mod_params = params;
+  std::map<std::string, std::string> mod_params, ulog_params;
+  for (const auto& param : params) {
+    if (StrBeginsWith(param.first, "ulog_")) {
+      ulog_params.emplace(param);
+    } else {
+      mod_params.emplace(param);
+    }
+  }
   std::string class_name = StrLowerCase(SearchMap(mod_params, "dbm", ""));
   if (class_name.empty()) {
     class_name = GuessClassNameFromPath(path);
@@ -348,7 +414,7 @@ Status PolyDBM::OpenAdvanced(
     if (file == nullptr) {
       return Status(Status::INVALID_ARGUMENT_ERROR, "unknown File class");
     }
-    const int64_t num_buckets = StrToInt(SearchMap(mod_params, "num_buckets", "-1"));
+    const int64_t num_buckets = StrToIntMetric(SearchMap(mod_params, "num_buckets", "-1"));
     mod_params.erase("num_buckets");
     if (!mod_params.empty()) {
       return Status(Status::INVALID_ARGUMENT_ERROR,
@@ -396,8 +462,8 @@ Status PolyDBM::OpenAdvanced(
     if (file == nullptr) {
       return Status(Status::INVALID_ARGUMENT_ERROR, "unknown File class");
     }
-    const int64_t cap_rec_num = StrToInt(SearchMap(mod_params, "cap_rec_num", "-1"));
-    const int64_t cap_mem_size = StrToInt(SearchMap(mod_params, "cap_mem_size", "-1"));
+    const int64_t cap_rec_num = StrToIntMetric(SearchMap(mod_params, "cap_rec_num", "-1"));
+    const int64_t cap_mem_size = StrToIntMetric(SearchMap(mod_params, "cap_mem_size", "-1"));
     mod_params.erase("cap_rec_num");
     mod_params.erase("cap_mem_size");
     if (!mod_params.empty()) {
@@ -418,7 +484,7 @@ Status PolyDBM::OpenAdvanced(
     if (file == nullptr) {
       return Status(Status::INVALID_ARGUMENT_ERROR, "unknown File class");
     }
-    const int64_t num_buckets = StrToInt(SearchMap(mod_params, "num_buckets", "-1"));
+    const int64_t num_buckets = StrToIntMetric(SearchMap(mod_params, "num_buckets", "-1"));
     mod_params.erase("num_buckets");
     if (!mod_params.empty()) {
       return Status(Status::INVALID_ARGUMENT_ERROR,
@@ -454,6 +520,20 @@ Status PolyDBM::OpenAdvanced(
   } else {
     return Status(Status::INVALID_ARGUMENT_ERROR, "unknown DBM class");
   }
+  Status status = MakeOwnedUpdateLogger(&ulog_params, &ulog_mq_, &ulog_);
+  if (!ulog_params.empty()) {
+    status |= Status(Status::INVALID_ARGUMENT_ERROR,
+                     StrCat("unsupported parameter: ", ulog_params.begin()->first));
+  }
+  if (status != Status::SUCCESS) {
+    ulog_.reset(nullptr);
+    ulog_mq_.reset(nullptr);
+    dbm_.reset(nullptr);
+    return status;
+  }
+  if (ulog_ != nullptr) {
+    dbm_->SetUpdateLogger(ulog_.get());
+  }
   return Status(Status::SUCCESS);
 }
 
@@ -462,6 +542,13 @@ Status PolyDBM::Close() {
     return Status(Status::PRECONDITION_ERROR, "not opened database");
   }
   Status status(Status::SUCCESS);
+  if (ulog_ != nullptr) {
+    ulog_.reset(nullptr);
+  }
+  if (ulog_mq_ != nullptr) {
+    status |= ulog_mq_->Close();
+    ulog_mq_.reset(nullptr);
+  }
   if (open_) {
     status |= dbm_->Close();
   }
@@ -506,9 +593,16 @@ Status PolyDBM::Append(std::string_view key, std::string_view value, std::string
   return dbm_->Append(key, value, delim);
 }
 
+Status PolyDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  if (dbm_ == nullptr) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  return dbm_->ProcessFirst(proc, writable);
+}
+
 Status PolyDBM::ProcessMulti(
-      const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
-      bool writable) {
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
+    bool writable) {
   return dbm_->ProcessMulti(key_proc_pairs, writable);
 }
 
@@ -540,6 +634,13 @@ Status PolyDBM::GetFilePath(std::string* path) {
   return dbm_->GetFilePath(path);
 }
 
+Status PolyDBM::GetTimestamp(double* timestamp) {
+  if (dbm_ == nullptr) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  return dbm_->GetTimestamp(timestamp);
+}
+
 Status PolyDBM::Clear() {
   if (dbm_ == nullptr) {
     return Status(Status::PRECONDITION_ERROR, "not opened database");
@@ -558,36 +659,46 @@ Status PolyDBM::RebuildAdvanced(const std::map<std::string, std::string>& params
     HashDBM::TuningParameters tuning_params;
     SetHashTuningParams(&mod_params, &tuning_params);
     const bool skip_broken_records = StrToBool(SearchMap(params, "skip_broken_records", "false"));
+    const bool sync_hard = StrToBool(SearchMap(params, "sync_hard", "false"));
     mod_params.erase("skip_broken_records");
+    mod_params.erase("sync_hard");
     if (!mod_params.empty()) {
       return Status(Status::INVALID_ARGUMENT_ERROR,
                     StrCat("unsupported parameter: ", mod_params.begin()->first));
     }
-    return hash_dbm->RebuildAdvanced(tuning_params, skip_broken_records);
+    return hash_dbm->RebuildAdvanced(tuning_params, skip_broken_records, sync_hard);
   }
   if (dbm_type == typeid(TreeDBM)) {
     TreeDBM* tree_dbm = dynamic_cast<TreeDBM*>(dbm_.get());
     TreeDBM::TuningParameters tuning_params;
     SetTreeTuningParams(&mod_params, &tuning_params);
+    const bool skip_broken_records = StrToBool(SearchMap(params, "skip_broken_records", "false"));
+    const bool sync_hard = StrToBool(SearchMap(params, "sync_hard", "false"));
+    mod_params.erase("skip_broken_records");
+    mod_params.erase("sync_hard");
     if (!mod_params.empty()) {
       return Status(Status::INVALID_ARGUMENT_ERROR,
                     StrCat("unsupported parameter: ", mod_params.begin()->first));
     }
-    return tree_dbm->RebuildAdvanced(tuning_params);
+    return tree_dbm->RebuildAdvanced(tuning_params, skip_broken_records, sync_hard);
   }
   if (dbm_type == typeid(SkipDBM)) {
     SkipDBM* skip_dbm = dynamic_cast<SkipDBM*>(dbm_.get());
     SkipDBM::TuningParameters tuning_params;
     SetSkipTuningParams(&mod_params, &tuning_params);
+    const bool skip_broken_records = StrToBool(SearchMap(params, "skip_broken_records", "false"));
+    const bool sync_hard = StrToBool(SearchMap(params, "sync_hard", "false"));
+    mod_params.erase("skip_broken_records");
+    mod_params.erase("sync_hard");
     if (!mod_params.empty()) {
       return Status(Status::INVALID_ARGUMENT_ERROR,
                     StrCat("unsupported parameter: ", mod_params.begin()->first));
     }
-    return skip_dbm->RebuildAdvanced(tuning_params);
+    return skip_dbm->RebuildAdvanced(tuning_params, skip_broken_records, sync_hard);
   }
   if (dbm_type == typeid(TinyDBM)) {
     TinyDBM* tiny_dbm = dynamic_cast<TinyDBM*>(dbm_.get());
-    const int64_t num_buckets = StrToInt(SearchMap(mod_params, "num_buckets", "-1"));
+    const int64_t num_buckets = StrToIntMetric(SearchMap(mod_params, "num_buckets", "-1"));
     mod_params.erase("num_buckets");
     if (!mod_params.empty()) {
       return Status(Status::INVALID_ARGUMENT_ERROR,
@@ -597,8 +708,8 @@ Status PolyDBM::RebuildAdvanced(const std::map<std::string, std::string>& params
   }
   if (dbm_type == typeid(CacheDBM)) {
     CacheDBM* cache_dbm = dynamic_cast<CacheDBM*>(dbm_.get());
-    const int64_t cap_rec_num = StrToInt(SearchMap(mod_params, "cap_rec_num", "-1"));
-    const int64_t cap_mem_size = StrToInt(SearchMap(mod_params, "cap_mem_size", "-1"));
+    const int64_t cap_rec_num = StrToIntMetric(SearchMap(mod_params, "cap_rec_num", "-1"));
+    const int64_t cap_mem_size = StrToIntMetric(SearchMap(mod_params, "cap_mem_size", "-1"));
     mod_params.erase("cap_rec_num");
     mod_params.erase("cap_mem_size");
     if (!mod_params.empty()) {
@@ -707,6 +818,20 @@ std::unique_ptr<DBM::Iterator> PolyDBM::MakeIterator() {
 
 std::unique_ptr<DBM> PolyDBM::MakeDBM() const {
   return std::make_unique<PolyDBM>();
+}
+
+DBM::UpdateLogger* PolyDBM::GetUpdateLogger() const {
+  if (dbm_ == nullptr) {
+    return nullptr;
+  }
+  return dbm_->GetUpdateLogger();
+}
+
+void PolyDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  if (dbm_ == nullptr) {
+    return;
+  }
+  dbm_->SetUpdateLogger(update_logger);
 }
 
 DBM* PolyDBM::GetInternalDBM() const {

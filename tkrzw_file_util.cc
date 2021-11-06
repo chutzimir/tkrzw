@@ -19,22 +19,10 @@
 #include "tkrzw_lib_common.h"
 #include "tkrzw_str_util.h"
 #include "tkrzw_thread_util.h"
-
-namespace tkrzw {
+#include "tkrzw_time_util.h"
 
 #if defined(_SYS_WINDOWS_)
-
-const char DIR_SEP_CHR = '\\';
-const char* const DIR_SEP_STR = "\\";
-const char EXT_SEP_CHR = '.';
-const char* const EXT_SEP_STR = ".";
-const char* const CURRENT_DIR_NAME = ".";
-const char* const PARENT_DIR_NAME = "..";
-const char* const TMP_DIR_CANDIDATES[] = {
-  "\\tmp", "\\temp", "\\var\\tmp", "\\",
-};
-
-#define getpid _getpid
+#include "tkrzw_sys_util_windows.h"
 #define open _open
 #define close _close
 #define read _read
@@ -42,19 +30,14 @@ const char* const TMP_DIR_CANDIDATES[] = {
 #define unlink _unlink
 #define mkdir(a,b) _mkdir(a)
 #define rmdir _rmdir
-
+const char* const TMP_DIR_CANDIDATES[] = {
+  "\\tmp", "\\temp", "\\var\\tmp", "\\",
+};
 #else
-
-const char DIR_SEP_CHR = '/';
-const char* const DIR_SEP_STR = "/";
-const char EXT_SEP_CHR = '.';
-const char* const EXT_SEP_STR = ".";
-const char* const CURRENT_DIR_NAME = ".";
-const char* const PARENT_DIR_NAME = "..";
+#include "tkrzw_sys_util_posix.h"
 const char* const TMP_DIR_CANDIDATES[] = {
   "/tmp", "/temp", "/var/tmp", "/",
 };
-
 #endif
 
 #if defined(_SYS_LINUX_)
@@ -62,13 +45,30 @@ const char* const TMP_DIR_CANDIDATES[] = {
 #include <linux/fs.h>
 #endif
 
+namespace tkrzw {
+
+#if defined(_SYS_WINDOWS_)
+const char DIR_SEP_CHR = '\\';
+const char* const DIR_SEP_STR = "\\";
+const char EXT_SEP_CHR = '.';
+const char* const EXT_SEP_STR = ".";
+const char* const CURRENT_DIR_NAME = ".";
+const char* const PARENT_DIR_NAME = "..";
+#else
+const char DIR_SEP_CHR = '/';
+const char* const DIR_SEP_STR = "/";
+const char EXT_SEP_CHR = '.';
+const char* const EXT_SEP_STR = ".";
+const char* const CURRENT_DIR_NAME = ".";
+const char* const PARENT_DIR_NAME = "..";
+#endif
+
 std::string MakeTemporaryName() {
   static std::atomic_uint32_t count(0);
   const uint32_t current_count = count++;
-  int32_t pid = getpid();
-  double wtime = GetWallTime();
-  std::unique_ptr<int> ptr(new int(0));
-  const std::string& joined = SPrintF("%x:%x:%f:%p", current_count, pid, wtime, ptr.get());
+  const uint32_t pid = GetProcessID();
+  const double wtime = GetWallTime();
+  const std::string& joined = SPrintF("%x:%x:%f", current_count, pid, wtime);
   const std::string& hashed =
       SPrintF("%04d%016llx", count % 10000, static_cast<unsigned long long>(HashFNV(joined)));
   return hashed;
@@ -110,7 +110,10 @@ std::string NormalizePath(const std::string& path) {
       continue;
     }
     if (elem == PARENT_DIR_NAME) {
-      if (!output_elems.empty()) {
+      if (output_elems.empty() && is_absolute) {
+      } else if (output_elems.empty() || output_elems.back() == PARENT_DIR_NAME) {
+        output_elems.emplace_back(PARENT_DIR_NAME);
+      } else {
         output_elems.pop_back();
       }
       continue;
@@ -158,6 +161,9 @@ std::string PathToDirectoryName(const std::string& path) {
   const size_t pos = tmp_path.rfind(DIR_SEP_CHR);
   if (pos == std::string::npos) {
     return CURRENT_DIR_NAME;
+  }
+  if (pos == 0) {
+    return DIR_SEP_STR;
   }
   return tmp_path.substr(0, pos);
 }
@@ -294,7 +300,22 @@ Status WriteFile(const std::string& path, std::string_view content) {
   return status;
 }
 
-Status ReadFile(const std::string& path, std::string* content) {
+Status WriteFileAtomic(const std::string& path, std::string_view content,
+                       const std::string& tmp_path) {
+  const std::string& mod_tmp_path = tmp_path.empty() ? path + ".tmp" : tmp_path;
+  Status status = WriteFile(mod_tmp_path, content);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  status = RenameFile(mod_tmp_path, path);
+  if (status != Status::SUCCESS) {
+    RemoveFile(mod_tmp_path);
+    return status;
+  }
+  return Status(Status::SUCCESS);
+}
+
+Status ReadFile(const std::string& path, std::string* content, int64_t max_size) {
   assert(content != nullptr);
   content->clear();
   const int32_t fd = open(path.c_str(), O_RDONLY);
@@ -304,8 +325,8 @@ Status ReadFile(const std::string& path, std::string* content) {
   Status status(Status::SUCCESS);
   constexpr size_t bufsiz = 8192;
   char buf[bufsiz];
-  while (true) {
-    int32_t size = read(fd, buf, bufsiz);
+  while (static_cast<int64_t>(content->size()) < max_size) {
+    int32_t size = read(fd, buf, std::min<int64_t>(bufsiz, max_size - content->size()));
     if (size <= 0) {
       if (size < 0) {
         status |= GetErrnoStatus("read", errno);
@@ -320,9 +341,11 @@ Status ReadFile(const std::string& path, std::string* content) {
   return status;
 }
 
-std::string ReadFileSimple(const std::string& path, std::string_view default_value) {
+std::string ReadFileSimple(const std::string& path, std::string_view default_value,
+                           int64_t max_size) {
   std::string content;
-  return ReadFile(path, &content) == Status::SUCCESS ? content : std::string(default_value);
+  return ReadFile(path, &content, max_size) == Status::SUCCESS ?
+      content : std::string(default_value);
 }
 
 Status TruncateFile(const std::string& path, int64_t size) {
@@ -415,13 +438,12 @@ Status CopyFileData(const std::string& src_path, const std::string& dest_path) {
     close(src_fd);
     return status;
   }
-  if (ftruncate(dest_fd, 0) != 0) {
-    const Status status = GetErrnoStatus("open", errno);
+  Status status = TruncateFile(dest_fd, 0);
+  if (status != Status::SUCCESS) {
     close(src_fd);
     close(dest_fd);
     return status;
   }
-  Status status(Status::SUCCESS);
   if (ioctl(dest_fd, FICLONE, src_fd) != 0) {
     while (file_size > 0) {
       const int64_t sent_size =
@@ -605,6 +627,44 @@ Status RemoveDirectory(const std::string& path, bool recursive) {
     }
   }
   return status;
+}
+
+Status SynchronizeFile(const std::string& path) {
+#if defined(_SYS_WINDOWS_)
+  if (PathIsDirectory(path)) {
+    return Status(Status::SUCCESS);
+  }
+  const DWORD amode = GENERIC_READ;
+  const DWORD smode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+  const DWORD cmode = OPEN_EXISTING;
+  const DWORD flags = FILE_FLAG_RANDOM_ACCESS;
+  const HANDLE file_handle =
+      CreateFile(path.c_str(), amode, smode, nullptr, cmode, flags, nullptr);
+  if (file_handle == nullptr || file_handle == INVALID_HANDLE_VALUE) {
+    return GetSysErrorStatus("CreateFile", GetLastError());
+  }
+  Status status(Status::SUCCESS);
+  if (!FlushFileBuffers(file_handle)) {
+    status |= GetSysErrorStatus("FlushFileBuffers", GetLastError());
+  }
+  if (!CloseHandle(file_handle)) {
+    status |= GetSysErrorStatus("CloseHandle", GetLastError());
+  }
+  return status;
+#else
+  const int32_t fd = open(path.c_str(), O_RDONLY);
+  if (fd < 0) {
+    return GetErrnoStatus("open", errno);
+  }
+  Status status(Status::SUCCESS);
+  if (fsync(fd) != 0) {
+    status = GetErrnoStatus("fsync", errno);
+  }
+  if (close(fd) != 0) {
+    status |= GetErrnoStatus("close", errno);
+  }
+  return status;
+#endif
 }
 
 TemporaryDirectory::TemporaryDirectory(
@@ -1138,7 +1198,8 @@ Status FileReader::ReadLine(std::string* str, size_t max_size) {
 
 FlatRecord::FlatRecord(File* file) :
     file_(file), offset_(0), whole_size_(0),
-    data_ptr_(nullptr), data_size_(0), body_buf_(nullptr) {}
+    data_ptr_(nullptr), data_size_(0), body_buf_(nullptr),
+    rec_type_(RECORD_NORMAL) {}
 
 FlatRecord::~FlatRecord() {
   delete[] body_buf_;
@@ -1161,7 +1222,11 @@ Status FlatRecord::Read(int64_t offset) {
     return status;
   }
   const char* rp = buffer_;
-  if (*(uint8_t*)rp != RECORD_MAGIC) {
+  if (*(uint8_t*)rp == RECORD_MAGIC_NORMAL) {
+    rec_type_ = RECORD_NORMAL;
+  } else if (*(uint8_t*)rp == RECORD_MAGIC_METADATA) {
+    rec_type_ = RECORD_METADATA;
+  } else {
     return Status(Status::BROKEN_DATA_ERROR, "invalid record magic number");
   }
   rp++;
@@ -1195,8 +1260,12 @@ Status FlatRecord::Read(int64_t offset) {
   return Status(Status::SUCCESS);
 }
 
-std::string_view FlatRecord::GetData() {
+std::string_view FlatRecord::GetData() const {
   return std::string_view(data_ptr_, data_size_);
+}
+
+FlatRecord::RecordType FlatRecord::GetRecordType() const {
+  return rec_type_;
 }
 
 size_t FlatRecord::GetOffset() const {
@@ -1207,12 +1276,19 @@ size_t FlatRecord::GetWholeSize() const {
   return whole_size_;
 }
 
-Status FlatRecord::Write(std::string_view data) {
+Status FlatRecord::Write(std::string_view data, RecordType rec_type) {
   whole_size_ = sizeof(uint8_t) + SizeVarNum(data.size()) + data.size();
   char stack[WRITE_BUFFER_SIZE];
   char* write_buf = whole_size_ > sizeof(stack) ? new char[whole_size_] : stack;
   char* wp = write_buf;
-  *(wp++) = RECORD_MAGIC;
+  switch (rec_type) {
+    case RECORD_METADATA:
+      *(wp++) = RECORD_MAGIC_METADATA;
+      break;
+    default:
+      *(wp++) = RECORD_MAGIC_NORMAL;
+      break;
+  }
   wp += WriteVarNum(wp, data.size());
   std::memcpy(wp, data.data(), data.size());
   const Status status = file_->Append(write_buf, whole_size_, &offset_);
@@ -1236,13 +1312,21 @@ FlatRecordReader::~FlatRecordReader() {
   delete[] buffer_;
 }
 
-Status FlatRecordReader::Read(std::string_view* str) {
+Status FlatRecordReader::Read(std::string_view* str, FlatRecord::RecordType* rec_type) {
   constexpr int64_t min_record_size = sizeof(uint8_t) * 2;
   constexpr size_t max_header_size = sizeof(uint8_t) + sizeof(uint64_t);
   if (index_ + max_header_size <= data_size_) {
     size_t record_size = data_size_ - index_;
     const char* rp = buffer_ + index_;
-    if (*(uint8_t*)rp != FlatRecord::RECORD_MAGIC) {
+    if (*(uint8_t*)rp == FlatRecord::RECORD_MAGIC_NORMAL) {
+      if (rec_type != nullptr) {
+        *rec_type = FlatRecord::RECORD_NORMAL;
+      }
+    } else if (*(uint8_t*)rp == FlatRecord::RECORD_MAGIC_METADATA) {
+      if (rec_type != nullptr) {
+        *rec_type = FlatRecord::RECORD_METADATA;
+      }
+    } else {
       return Status(Status::BROKEN_DATA_ERROR, "invalid record magic number");
     }
     rp++;
@@ -1279,7 +1363,15 @@ Status FlatRecordReader::Read(std::string_view* str) {
   }
   size_t record_size = data_size_;
   const char* rp = buffer_;
-  if (*(uint8_t*)rp != FlatRecord::RECORD_MAGIC) {
+  if (*(uint8_t*)rp == FlatRecord::RECORD_MAGIC_NORMAL) {
+    if (rec_type != nullptr) {
+      *rec_type = FlatRecord::RECORD_NORMAL;
+    }
+  } else if (*(uint8_t*)rp == FlatRecord::RECORD_MAGIC_METADATA) {
+    if (rec_type != nullptr) {
+      *rec_type = FlatRecord::RECORD_METADATA;
+    }
+  } else {
     return Status(Status::BROKEN_DATA_ERROR, "invalid record magic number");
   }
   rp++;
@@ -1308,7 +1400,15 @@ Status FlatRecordReader::Read(std::string_view* str) {
   }
   record_size = buffer_size_;
   rp = buffer_;
-  if (*(uint8_t*)rp != FlatRecord::RECORD_MAGIC) {
+  if (*(uint8_t*)rp == FlatRecord::RECORD_MAGIC_NORMAL) {
+    if (rec_type != nullptr) {
+      *rec_type = FlatRecord::RECORD_NORMAL;
+    }
+  } else if (*(uint8_t*)rp == FlatRecord::RECORD_MAGIC_METADATA) {
+    if (rec_type != nullptr) {
+      *rec_type = FlatRecord::RECORD_METADATA;
+    }
+  } else {
     return Status(Status::BROKEN_DATA_ERROR, "invalid record magic number");
   }
   rp++;

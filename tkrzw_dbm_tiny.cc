@@ -27,14 +27,14 @@
 
 namespace tkrzw {
 
-constexpr int32_t RECORD_MUTEX_NUM_SLOTS = 128;
-constexpr int64_t MAX_NUM_BUCKETS = 1099511627689LL;
+static constexpr int32_t RECORD_MUTEX_NUM_SLOTS = 128;
+static constexpr int64_t MAX_NUM_BUCKETS = 1099511627689LL;
 
 struct TinyRecord final {
   char* child;
   int32_t key_size;
-  const char* key_ptr;
   int32_t value_size;
+  const char* key_ptr;
   const char* value_ptr;
   char* Serialize() const;
   char* Reserialize(char* ptr, int32_t old_value_size) const;
@@ -56,10 +56,12 @@ class TinyDBMImpl final {
   Status ProcessMulti(
       const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
       bool writable);
+  Status ProcessFirst(DBM::RecordProcessor* proc, bool writable);
   Status ProcessEach(DBM::RecordProcessor* proc, bool writable);
   Status Count(int64_t* count);
   Status GetFileSize(int64_t* size);
   Status GetFilePath(std::string* path);
+  Status GetTimestamp(double* timestamp);
   Status Clear();
   Status Rebuild(int64_t num_buckets);
   Status ShouldBeRebuilt(bool* tobe);
@@ -68,6 +70,9 @@ class TinyDBMImpl final {
   bool IsOpen();
   bool IsWritable();
   std::unique_ptr<DBM> MakeDBM();
+  DBM::UpdateLogger* GetUpdateLogger();
+  void SetUpdateLogger(DBM::UpdateLogger* update_logger);
+  File* GetInternalFile() const;
 
  private:
   void CancelIterators();
@@ -85,10 +90,13 @@ class TinyDBMImpl final {
   std::unique_ptr<File> file_;
   bool open_;
   bool writable_;
+  int32_t open_options_;
   std::string path_;
+  double timestamp_;
   std::atomic_int64_t num_records_;
   int64_t num_buckets_;
   char** buckets_;
+  DBM::UpdateLogger* update_logger_;
   SpinSharedMutex mutex_;
   HashMutex<SpinSharedMutex> record_mutex_;
 };
@@ -196,8 +204,9 @@ void TinyRecord::Deserialize(const char* ptr) {
 }
 
 TinyDBMImpl::TinyDBMImpl(std::unique_ptr<File> file, int64_t num_buckets)
-    : iterators_(), file_(std::move(file)), open_(false), writable_(false), path_(),
-      num_records_(0), num_buckets_(0), buckets_(nullptr),
+    : iterators_(), file_(std::move(file)),
+      open_(false), writable_(false), open_options_(0), path_(), timestamp_(0),
+      num_records_(0), num_buckets_(0), buckets_(nullptr), update_logger_(nullptr),
       mutex_(),
       record_mutex_(RECORD_MUTEX_NUM_SLOTS, 1, PrimaryHash) {
   if (num_buckets > 0) {
@@ -229,6 +238,9 @@ Status TinyDBMImpl::Open(const std::string& path, bool writable, int32_t options
   if (status != Status::SUCCESS) {
     return status;
   }
+  if (file_->GetSizeSimple() < 1) {
+    timestamp_ = GetWallTime();
+  }
   status = ImportRecords();
   if (status != Status::SUCCESS) {
     file_->Close();
@@ -236,6 +248,7 @@ Status TinyDBMImpl::Open(const std::string& path, bool writable, int32_t options
   }
   open_ = true;
   writable_ = writable;
+  open_options_ = options;
   path_ = norm_path;
   return Status(Status::SUCCESS);
 }
@@ -256,7 +269,9 @@ Status TinyDBMImpl::Close() {
   InitializeBuckets();
   open_ = false;
   writable_ = false;
+  open_options_ = 0;
   path_.clear();
+  timestamp_ = 0;
   num_records_.store(0);
   return status;
 }
@@ -294,6 +309,36 @@ Status TinyDBMImpl::ProcessMulti(
     ProcessImpl(key_proc.first, bucket_index, key_proc.second, writable);
   }
   return Status(Status::SUCCESS);
+}
+
+Status TinyDBMImpl::ProcessFirst(DBM::RecordProcessor* proc, bool writable) {
+  if (writable) {
+    std::lock_guard<SpinSharedMutex> lock(mutex_);
+    TinyRecord rec;
+    for (int64_t bucket_index = 0; bucket_index < num_buckets_; bucket_index++) {
+      char* ptr = buckets_[bucket_index];
+      if (ptr != nullptr) {
+        rec.Deserialize(ptr);
+        const std::string key(rec.key_ptr, rec.key_size);
+        ProcessImpl(key, bucket_index, proc, true);
+        return Status(Status::SUCCESS);
+      }
+    }
+  } else {
+    std::shared_lock<SpinSharedMutex> lock(mutex_);
+    TinyRecord rec;
+    for (int64_t bucket_index = 0; bucket_index < num_buckets_; bucket_index++) {
+      char* ptr = buckets_[bucket_index];
+      if (ptr != nullptr) {
+        rec.Deserialize(ptr);
+        const std::string_view key(rec.key_ptr, rec.key_size);
+        const std::string_view value (rec.value_ptr, rec.value_size);
+        proc->ProcessFull(key, value);
+        return Status(Status::SUCCESS);
+      }
+    }
+  }
+  return Status(Status::NOT_FOUND_ERROR);
 }
 
 Status TinyDBMImpl::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
@@ -354,8 +399,20 @@ Status TinyDBMImpl::GetFilePath(std::string* path) {
   return Status(Status::SUCCESS);
 }
 
+Status TinyDBMImpl::GetTimestamp(double* timestamp) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  *timestamp = timestamp_;
+  return Status(Status::SUCCESS);
+}
+
 Status TinyDBMImpl::Clear() {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
+  if (update_logger_ != nullptr) {
+    update_logger_->WriteClear();
+  }
   ReleaseAllRecords();
   CancelIterators();
   xfree(buckets_);
@@ -398,6 +455,9 @@ Status TinyDBMImpl::ShouldBeRebuilt(bool* tobe) {
 Status TinyDBMImpl::Synchronize(bool hard, DBM::FileProcessor* proc) {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
   Status status(Status::SUCCESS);
+  if (writable_ && update_logger_ != nullptr) {
+    status |= update_logger_->Synchronize(hard);
+  }
   if (open_ && writable_) {
     status |= ExportRecords();
     status |= file_->Synchronize(hard);
@@ -417,6 +477,7 @@ std::vector<std::pair<std::string, std::string>> TinyDBMImpl::Inspect() {
   Add("class", "TinyDBM");
   if (open_) {
     Add("path", path_);
+    Add("timestamp", SPrintF("%.6f", timestamp_));
   }
   Add("num_records", ToString(num_records_.load()));
   Add("num_buckets", ToString(num_buckets_));
@@ -436,6 +497,20 @@ bool TinyDBMImpl::IsWritable() {
 std::unique_ptr<DBM> TinyDBMImpl::MakeDBM() {
   std::shared_lock<SpinSharedMutex> lock(mutex_);
   return std::make_unique<TinyDBM>(file_->MakeFile(), num_buckets_);
+}
+
+DBM::UpdateLogger* TinyDBMImpl::GetUpdateLogger() {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  return update_logger_;
+}
+
+void TinyDBMImpl::SetUpdateLogger(DBM::UpdateLogger* update_logger) {
+  std::lock_guard<SpinSharedMutex> lock(mutex_);
+  update_logger_ = update_logger;
+}
+
+File* TinyDBMImpl::GetInternalFile() const {
+  return file_.get();
 }
 
 void TinyDBMImpl::CancelIterators() {
@@ -471,21 +546,37 @@ Status TinyDBMImpl::ImportRecords() {
   std::string key_store;
   while (true) {
     std::string_view key;
-    Status status = reader.Read(&key);
+    FlatRecord::RecordType rec_type;
+    Status status = reader.Read(&key, &rec_type);
     if (status != Status::SUCCESS) {
       if (status != Status::NOT_FOUND_ERROR) {
         return status;
       }
       break;
     }
+    if (rec_type != FlatRecord::RECORD_NORMAL) {
+      if (rec_type == FlatRecord::RECORD_METADATA) {
+        const auto& meta = DeserializeStrMap(key);
+        if (StrContains(SearchMap(meta, "class", ""), "DBM")) {
+          const auto& tsexpr = SearchMap(meta, "timestamp", "");
+          if (!tsexpr.empty()) {
+            timestamp_ = StrToDouble(tsexpr);
+          }
+        }
+      }
+      continue;
+    }
     key_store = key;
     std::string_view value;
-    status = reader.Read(&value);
+    status = reader.Read(&value, &rec_type);
     if (status != Status::SUCCESS) {
       if (status != Status::NOT_FOUND_ERROR) {
         return status;
       }
       return Status(Status::BROKEN_DATA_ERROR, "odd number of records");
+    }
+    if (rec_type != FlatRecord::RECORD_NORMAL) {
+      return Status(Status::BROKEN_DATA_ERROR, "invalid metadata position");
     }
     DBM::RecordProcessorSet setter(&status, value, true, nullptr);
     ScopedHashLock record_lock(record_mutex_, key_store, true);
@@ -496,28 +587,42 @@ Status TinyDBMImpl::ImportRecords() {
 }
 
 Status TinyDBMImpl::ExportRecords() {
-  Status status = file_->Truncate(0);
+  Status status = file_->Close();
   if (status != Status::SUCCESS) {
     return status;
   }
+  const std::string export_path = path_ + ".tmp.export";
+  const int32_t export_options = File::OPEN_TRUNCATE | (open_options_ & File::OPEN_SYNC_HARD);
+  status = file_->Open(export_path, true, export_options);
+  if (status != Status::SUCCESS) {
+    file_->Open(path_, true, open_options_ & ~File::OPEN_TRUNCATE);
+    return status;
+  }
   FlatRecord flat_rec(file_.get());
+  std::map<std::string, std::string> meta;
+  meta["class"] = "TinyDBM";
+  meta["timestamp"] = SPrintF("%.6f", GetWallTime());
+  meta["num_records"] = ToString(num_records_.load());
+  meta["num_buckets"] = ToString(num_buckets_);
+  status |= flat_rec.Write(SerializeStrMap(meta), FlatRecord::RECORD_METADATA);
   TinyRecord rec;
   for (int64_t bucket_index = 0; bucket_index < num_buckets_; bucket_index++) {
     char* ptr = buckets_[bucket_index];
     while (ptr != nullptr) {
       rec.Deserialize(ptr);
-      status = flat_rec.Write(std::string_view(rec.key_ptr, rec.key_size));
+      status |= flat_rec.Write(std::string_view(rec.key_ptr, rec.key_size));
+      status |= flat_rec.Write(std::string_view(rec.value_ptr, rec.value_size));
       if (status != Status::SUCCESS) {
-        return status;
-      }
-      status = flat_rec.Write(std::string_view(rec.value_ptr, rec.value_size));
-      if (status != Status::SUCCESS) {
-        return status;
+        break;
       }
       ptr = rec.child;
     }
   }
-  return Status(Status::SUCCESS);
+  status |= file_->Close();
+  status |= RenameFile(export_path, path_);
+  RemoveFile(export_path);
+  status |= file_->Open(path_, true, open_options_ & ~File::OPEN_TRUNCATE);;
+  return status;
 }
 
 void TinyDBMImpl::ProcessImpl(
@@ -533,6 +638,13 @@ void TinyDBMImpl::ProcessImpl(
     if (key == rec_key) {
       std::string_view new_value = proc->ProcessFull(key, rec_value);
       if (new_value.data() != DBM::RecordProcessor::NOOP.data() && writable) {
+        if (update_logger_ != nullptr) {
+          if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+            update_logger_->WriteRemove(key);
+          } else {
+            update_logger_->WriteSet(key, new_value);
+          }
+        }
         if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
           xfree(ptr);
           if (parent == nullptr) {
@@ -562,6 +674,9 @@ void TinyDBMImpl::ProcessImpl(
   const std::string_view new_value = proc->ProcessEmpty(key);
   if (new_value.data() != DBM::RecordProcessor::NOOP.data() &&
       new_value.data() != DBM::RecordProcessor::REMOVE.data() && writable) {
+    if (update_logger_ != nullptr) {
+      update_logger_->WriteSet(key, new_value);
+    }
     rec.child = top;
     rec.key_ptr = key.data();
     rec.key_size = key.size();
@@ -584,6 +699,10 @@ void TinyDBMImpl::AppendImpl(
     const std::string_view rec_value(rec.value_ptr, rec.value_size);
     if (key == rec_key) {
       char* new_ptr = rec.ReserializeAppend(ptr, value, delim);
+      if (update_logger_ != nullptr) {
+        rec.Deserialize(new_ptr);
+        update_logger_->WriteSet(key, std::string_view(rec.value_ptr, rec.value_size));
+      }
       if (new_ptr != ptr) {
         if (parent == nullptr) {
           buckets_[bucket_index] = new_ptr;
@@ -595,6 +714,9 @@ void TinyDBMImpl::AppendImpl(
     }
     parent = ptr;
     ptr = rec.child;
+  }
+  if (update_logger_ != nullptr) {
+    update_logger_->WriteSet(key, value);
   }
   rec.child = top;
   rec.key_ptr = key.data();
@@ -769,9 +891,14 @@ Status TinyDBM::Append(std::string_view key, std::string_view value, std::string
 }
 
 Status TinyDBM::ProcessMulti(
-      const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
-      bool writable) {
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
+    bool writable) {
   return impl_->ProcessMulti(key_proc_pairs, writable);
+}
+
+Status TinyDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  assert(proc != nullptr);
+  return impl_->ProcessFirst(proc, writable);
 }
 
 Status TinyDBM::ProcessEach(RecordProcessor* proc, bool writable) {
@@ -792,6 +919,11 @@ Status TinyDBM::GetFileSize(int64_t* size) {
 Status TinyDBM::GetFilePath(std::string* path) {
   assert(path != nullptr);
   return impl_->GetFilePath(path);
+}
+
+Status TinyDBM::GetTimestamp(double* timestamp) {
+  assert(timestamp != nullptr);
+  return impl_->GetTimestamp(timestamp);
 }
 
 Status TinyDBM::Clear() {
@@ -830,6 +962,18 @@ std::unique_ptr<DBM::Iterator> TinyDBM::MakeIterator() {
 
 std::unique_ptr<DBM> TinyDBM::MakeDBM() const {
   return impl_->MakeDBM();
+}
+
+DBM::UpdateLogger* TinyDBM::GetUpdateLogger() const {
+  return impl_->GetUpdateLogger();
+}
+
+void TinyDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  impl_->SetUpdateLogger(update_logger);
+}
+
+File* TinyDBM::GetInternalFile() const {
+  return impl_->GetInternalFile();
 }
 
 TinyDBM::Iterator::Iterator(TinyDBMImpl* dbm_impl) {

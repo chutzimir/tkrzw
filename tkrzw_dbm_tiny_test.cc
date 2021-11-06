@@ -19,6 +19,7 @@
 #include "tkrzw_dbm.h"
 #include "tkrzw_dbm_test_common.h"
 #include "tkrzw_dbm_tiny.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_file_mmap.h"
 #include "tkrzw_file_pos.h"
@@ -97,6 +98,31 @@ TEST_F(TinyDBMTest, RecordMigration) {
   EXPECT_EQ(tkrzw::Status::SUCCESS, file.Open(flat_file_path, true));
   RecordMigrationTest(&dbm, &file);
   EXPECT_EQ(tkrzw::Status::SUCCESS, file.Close());
+}
+
+TEST_F(TinyDBMTest, GetInternalFile) {
+  tkrzw::TemporaryDirectory tmp_dir(true, "tkrzw-");
+  const std::string file_path = tmp_dir.MakeUniquePath();
+  tkrzw::TinyDBM dbm(100);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Open(file_path, true, tkrzw::File::OPEN_TRUNCATE));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Set("one", "first"));
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Set("two", "second"));
+  tkrzw::File* file = dbm.GetInternalFile();
+  EXPECT_EQ(0, file->GetSizeSimple());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Close());
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Open(file_path, true));
+  EXPECT_EQ(2, dbm.CountSimple());
+  EXPECT_EQ("first", dbm.GetSimple("one"));
+  EXPECT_EQ("second", dbm.GetSimple("two"));
+  const int64_t file_size = file->GetSizeSimple();
+  EXPECT_GT(file_size, 0);
+  EXPECT_EQ(dbm.GetFileSizeSimple(), file_size);
+  EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Close());
+}
+
+TEST_F(TinyDBMTest, UpdateLogger) {
+  tkrzw::TinyDBM dbm(100);
+  UpdateLoggerTest(&dbm);
 }
 
 // END OF FILE

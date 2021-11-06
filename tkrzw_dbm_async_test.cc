@@ -134,6 +134,20 @@ TEST(AsyncDBMTest, Basic) {
     EXPECT_EQ("4567", async.Get("a").get().second);
     EXPECT_EQ(tkrzw::Status::SUCCESS,
               async.CompareExchange("a", "4567", std::string_view()).get());
+    EXPECT_EQ(tkrzw::Status::INFEASIBLE_ERROR,
+              async.CompareExchange("a", tkrzw::DBM::ANY_DATA, "abc").get());
+    EXPECT_EQ(tkrzw::Status::SUCCESS,
+              async.CompareExchange("a", std::string_view(), "abc").get());
+    EXPECT_EQ("abc", dbm.GetSimple("a"));
+    EXPECT_EQ(tkrzw::Status::SUCCESS,
+              async.CompareExchange("a", tkrzw::DBM::ANY_DATA, "def").get());
+    EXPECT_EQ("def", dbm.GetSimple("a"));
+    EXPECT_EQ(tkrzw::Status::SUCCESS,
+              async.CompareExchange("a", tkrzw::DBM::ANY_DATA, tkrzw::DBM::ANY_DATA).get());
+    EXPECT_EQ("def", dbm.GetSimple("a"));
+    EXPECT_EQ(tkrzw::Status::SUCCESS,
+              async.CompareExchange("a", tkrzw::DBM::ANY_DATA, std::string_view()).get());
+    EXPECT_EQ("", dbm.GetSimple("a"));
     EXPECT_EQ(tkrzw::Status::SUCCESS, async.Increment("b", 2, 100).get().first);
     EXPECT_EQ(105, async.Increment("b", 3, 100).get().second);
     const std::map<std::string_view, std::string_view> records = {{"a", "A"}, {"b", "BB"}};
@@ -169,6 +183,17 @@ TEST(AsyncDBMTest, Basic) {
       kv_list({{"1", std::string_view()}, {"3", std::string_view()}, {"4", "hello"}})).get());
     EXPECT_EQ(tkrzw::Status::SUCCESS, async.CompareExchangeMulti(
         kv_list({{"4", "hello"}}), kv_list({{"4", std::string_view()}})).get());
+    EXPECT_EQ(tkrzw::Status::INFEASIBLE_ERROR, async.CompareExchangeMulti(
+        kv_list({{"xyz", tkrzw::DBM::ANY_DATA}}), kv_list({{"xyz", "abc"}})).get());
+    EXPECT_EQ(tkrzw::Status::SUCCESS, async.CompareExchangeMulti(
+        kv_list({{"xyz", std::string_view()}}), kv_list({{"xyz", "abc"}})).get());
+    EXPECT_EQ("abc", async.Get("xyz").get().second);
+    EXPECT_EQ(tkrzw::Status::SUCCESS, async.CompareExchangeMulti(
+        kv_list({{"xyz", tkrzw::DBM::ANY_DATA}}), kv_list({{"xyz", "def"}})).get());
+    EXPECT_EQ("def", async.Get("xyz").get().second);
+    EXPECT_EQ(tkrzw::Status::SUCCESS, async.CompareExchangeMulti(
+        kv_list({{"xyz", tkrzw::DBM::ANY_DATA}}), kv_list({{"xyz", std::string_view()}})).get());
+    EXPECT_EQ("", async.Get("xyz").get().second);
   }
   {
     std::lock_guard lock(postproc_mutex);
@@ -179,6 +204,24 @@ TEST(AsyncDBMTest, Basic) {
     EXPECT_EQ(1, status_counter["SetMulti:SUCCESS"]);
     EXPECT_EQ(1, status_counter["AppendMulti:SUCCESS"]);
     EXPECT_EQ(1, status_counter["RemoveMulti:SUCCESS"]);
+    status_counter.clear();
+  }
+  {
+    tkrzw::AsyncDBM async(&dbm, 4);
+    async.SetCommonPostprocessor(postproc);
+    for (int32_t i = 1; i <= 100; i++) {
+      const std::string old_key = tkrzw::StrCat("foo:", i);
+      EXPECT_EQ(tkrzw::Status::SUCCESS, async.Set(old_key, old_key).get());
+      const std::string new_key = tkrzw::StrCat("bar:", i);
+      EXPECT_EQ(tkrzw::Status::SUCCESS, async.Rekey(old_key, new_key, false, false).get());
+      EXPECT_EQ(old_key, async.Get(new_key).get().second);
+    }
+  }
+  {
+    std::lock_guard lock(postproc_mutex);
+    EXPECT_EQ(100, status_counter["Set:SUCCESS"]);
+    EXPECT_EQ(100, status_counter["Rekey:SUCCESS"]);
+    EXPECT_EQ(100, status_counter["Get:SUCCESS"]);
   }
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Close());
 }
@@ -276,6 +319,28 @@ TEST(AsyncDBMTest, Process) {
     EXPECT_EQ(tkrzw::Status::SUCCESS, r8);
     EXPECT_EQ("four", dbm.GetSimple("a"));
     EXPECT_EQ("cuatro", dbm.GetSimple("b"));
+    EXPECT_EQ(tkrzw::Status::SUCCESS, async.Set("!!", "foo", false).get());
+    EXPECT_EQ(tkrzw::Status::SUCCESS,
+              async.ProcessFirst(std::make_unique<Bracketter>(), true).get().first);
+    std::string first_key, first_value;
+    auto r9 = async.ProcessFirst([&](
+        std::string_view key, std::string_view value) -> std::string_view {
+                                  first_key = key;
+                                  first_value = value;
+                                  return tkrzw::DBM::RecordProcessor::NOOP;
+                                }, true).get();
+    EXPECT_EQ(tkrzw::Status::SUCCESS, r9);
+    EXPECT_EQ("!!", first_key);
+    EXPECT_EQ("[foo]", first_value);
+    auto r10 = async.PopFirst().get();
+    EXPECT_EQ(tkrzw::Status::SUCCESS, r10.first);
+    EXPECT_EQ("!!", r10.second.first);
+    EXPECT_EQ("[foo]", r10.second.second);
+    EXPECT_EQ(tkrzw::Status::SUCCESS, async.PushLast("bar", 0).get());
+    auto r11 = async.PopFirst().get();
+    EXPECT_EQ(tkrzw::Status::SUCCESS, r11.first);
+    EXPECT_EQ(std::string("\0\0\0\0\0\0\0\0", 8), r11.second.first);
+    EXPECT_EQ("bar", r11.second.second);
   }
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Close());
 }
@@ -417,6 +482,16 @@ TEST(AsyncDBMTest, StatusFeature) {
         EXPECT_EQ(tkrzw::Status::SUCCESS, remove_result);
       }
     }
+    tkrzw::StatusFuture clear_future(async.Clear());
+    EXPECT_EQ(tkrzw::Status::SUCCESS, clear_future.Get());
+    EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Set("aa", "AAA"));
+    tkrzw::StatusFuture rekey_future(async.Rekey("aa", "bb"));
+    EXPECT_EQ(tkrzw::Status::SUCCESS, rekey_future.Get());
+    tkrzw::StatusFuture pop_future(async.PopFirst());
+    const auto& pop_result = pop_future.GetStringPair();
+    EXPECT_EQ(tkrzw::Status::SUCCESS, pop_result.first);
+    EXPECT_EQ("bb", pop_result.second.first);
+    EXPECT_EQ("AAA", pop_result.second.second);
   }
   EXPECT_EQ(tkrzw::Status::SUCCESS, dbm.Close());
 }

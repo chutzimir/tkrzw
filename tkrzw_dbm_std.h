@@ -48,12 +48,12 @@ class StdHashDBM final : public DBM {
    * cannot be shared by multiple threads.
    */
   class Iterator final : public DBM::Iterator {
-    friend class tkrzw::StdHashDBM;
+    friend class StdHashDBM;
    public:
     /**
      * Destructor.
      */
-    virtual ~Iterator();
+    ~Iterator();
 
     /**
      * Copy and assignment are disabled.
@@ -157,7 +157,7 @@ class StdHashDBM final : public DBM {
   /**
    * Destructor.
    */
-  virtual ~StdHashDBM();
+  ~StdHashDBM();
 
   /**
    * Copy and assignment are disabled.
@@ -210,6 +210,17 @@ class StdHashDBM final : public DBM {
       bool writable) override;
 
   /**
+   * Processes the first record with a processor.
+   * @param proc The pointer to the processor object.
+   * @param writable True if the processor can edit the record.
+   * @return The result status.
+   * @details If the first record exists, the ProcessFull of the processor is called.
+   * Otherwise, this method fails and no method of the processor is called.  This method can be
+   * slow because it can scan all buckets.
+   */
+  Status ProcessFirst(RecordProcessor* proc, bool writable) override;
+
+  /**
    * Processes each and every record in the database with a processor.
    * @param proc The pointer to the processor object.
    * @param writable True if the processor can edit the record.
@@ -240,6 +251,15 @@ class StdHashDBM final : public DBM {
    * @return The result status.
    */
   Status GetFilePath(std::string* path) override;
+
+  /**
+   * Gets the timestamp in seconds of the last modified time.
+   * @param timestamp The pointer to a double object to contain the timestamp.
+   * @return The result status.
+   * @details The timestamp is updated when the database opened in the writable mode is closed
+   * or synchronized, even if no updating opertion is done.
+   */
+  Status GetTimestamp(double* timestamp) override;
 
   /**
    * Removes all records.
@@ -317,9 +337,30 @@ class StdHashDBM final : public DBM {
    */
   std::unique_ptr<DBM> MakeDBM() const override;
 
+  /**
+   * Gets the logger to write all update operations.
+   * @return The update logger if it has been set or nullptr if it hasn't.
+   */
+  UpdateLogger* GetUpdateLogger() const override;
+
+  /**
+   * Sets the logger to write all update operations.
+   * @param update_logger The pointer to the update logger object.  Ownership is not taken.
+   * If it is nullptr, no logger is used.
+   */
+  void SetUpdateLogger(UpdateLogger* update_logger) override;
+
+  /**
+   * Gets the pointer to the internal file object.
+   * @return The pointer to the internal file object.
+   * @details Accessing the internal file viorates encapsulation policy.  This should be used
+   * only for testing and debugging.
+   */
+  File* GetInternalFile() const;
+
  private:
   /** Pointer to the actual implementation. */
-  class StdHashDBMImpl* impl_;
+  StdHashDBMImpl* impl_;
 };
 
 class StdTreeDBMImpl;
@@ -339,12 +380,12 @@ class StdTreeDBM final : public DBM {
    * cannot be shared by multiple threads.
    */
   class Iterator final : public DBM::Iterator {
-    friend class tkrzw::StdTreeDBM;
+    friend class StdTreeDBM;
    public:
     /**
      * Destructor.
      */
-    virtual ~Iterator();
+    ~Iterator();
 
     /**
      * Copy and assignment are disabled.
@@ -447,7 +488,7 @@ class StdTreeDBM final : public DBM {
   /**
    * Destructor.
    */
-  virtual ~StdTreeDBM();
+  ~StdTreeDBM();
 
   /**
    * Copy and assignment are disabled.
@@ -500,6 +541,17 @@ class StdTreeDBM final : public DBM {
       bool writable) override;
 
   /**
+   * Processes the first record with a processor.
+   * @param proc The pointer to the processor object.
+   * @param writable True if the processor can edit the record.
+   * @return The result status.
+   * @details If the first record exists, the ProcessFull of the processor is called.
+   * Otherwise, this method fails and no method of the processor is called.  The first record
+   * has the lowest key of all.
+   */
+  Status ProcessFirst(RecordProcessor* proc, bool writable) override;
+
+  /**
    * Processes each and every record in the database with a processor.
    * @param proc The pointer to the processor object.
    * @param writable True if the processor can edit the record.
@@ -530,6 +582,15 @@ class StdTreeDBM final : public DBM {
    * @return The result status.
    */
   Status GetFilePath(std::string* path) override;
+
+  /**
+   * Gets the timestamp in seconds of the last modified time.
+   * @param timestamp The pointer to a double object to contain the timestamp.
+   * @return The result status.
+   * @details The timestamp is updated when the database opened in the writable mode is closed
+   * or synchronized, even if no updating opertion is done.
+   */
+  Status GetTimestamp(double* timestamp) override;
 
   /**
    * Removes all records.
@@ -607,9 +668,30 @@ class StdTreeDBM final : public DBM {
    */
   std::unique_ptr<DBM> MakeDBM() const override;
 
+  /**
+   * Gets the logger to write all update operations.
+   * @return The update logger if it has been set or nullptr if it hasn't.
+   */
+  UpdateLogger* GetUpdateLogger() const override;
+
+  /**
+   * Sets the logger to write all update operations.
+   * @param update_logger The pointer to the update logger object.  Ownership is not taken.
+   * If it is nullptr, no logger is used.
+   */
+  void SetUpdateLogger(UpdateLogger* update_logger) override;
+
+  /**
+   * Gets the pointer to the internal file object.
+   * @return The pointer to the internal file object.
+   * @details Accessing the internal file viorates encapsulation policy.  This should be used
+   * only for testing and debugging.
+   */
+  File* GetInternalFile() const;
+
  private:
   /** Pointer to the actual implementation. */
-  class StdTreeDBMImpl* impl_;
+  StdTreeDBMImpl* impl_;
 };
 
 }  // namespace tkrzw

@@ -42,10 +42,12 @@ class StdDBMImpl {
   Status ProcessMulti(
       const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
       bool writable);
+  Status ProcessFirst(DBM::RecordProcessor* proc, bool writable);
   Status ProcessEach(DBM::RecordProcessor* proc, bool writable);
   Status Count(int64_t* count);
   Status GetFileSize(int64_t* size);
   Status GetFilePath(std::string* path);
+  Status GetTimestamp(double* timestamp);
   Status Clear();
   Status Rebuild();
   Status ShouldBeRebuilt(bool* tobe);
@@ -54,6 +56,9 @@ class StdDBMImpl {
   bool IsOpen();
   bool IsWritable();
   std::unique_ptr<DBM> MakeDBM();
+  DBM::UpdateLogger* GetUpdateLogger();
+  void SetUpdateLogger(DBM::UpdateLogger* update_logger);
+  File* GetInternalFile() const;
 
  private:
   void CancelIterators();
@@ -65,7 +70,10 @@ class StdDBMImpl {
   std::unique_ptr<File> file_;
   bool open_;
   bool writable_;
+  int32_t open_options_;
   std::string path_;
+  double timestamp_;
+  DBM::UpdateLogger* update_logger_;
   SpinSharedMutex mutex_;
 };
 
@@ -91,12 +99,14 @@ class StdDBMIteratorImpl {
 
 template <class STRMAP>
 StdDBMImpl<STRMAP>::StdDBMImpl(std::unique_ptr<File> file, int64_t num_buckets)
-    : file_(std::move(file)), open_(false), writable_(false), path_() {
+    : file_(std::move(file)), open_(false), writable_(false), open_options_(0),
+      path_(), timestamp_(0), update_logger_(nullptr), mutex_() {
 }
 
 template <>
 StdDBMImpl<StringHashMap>::StdDBMImpl(std::unique_ptr<File> file, int64_t num_buckets)
-    : file_(std::move(file)), open_(false), writable_(false), path_() {
+    : file_(std::move(file)), open_(false), writable_(false), path_(),
+      update_logger_(nullptr), mutex_() {
   map_.rehash(num_buckets);
   map_.max_load_factor(FLOATMAX);
 }
@@ -122,6 +132,9 @@ Status StdDBMImpl<STRMAP>::Open(const std::string& path, bool writable, int32_t 
   if (status != Status::SUCCESS) {
     return status;
   }
+  if (file_->GetSizeSimple() < 1) {
+    timestamp_ = GetWallTime();
+  }
   status = ImportRecords();
   if (status != Status::SUCCESS) {
     file_->Close();
@@ -129,6 +142,7 @@ Status StdDBMImpl<STRMAP>::Open(const std::string& path, bool writable, int32_t 
   }
   open_ = true;
   writable_ = writable;
+  open_options_ = options;
   path_ = norm_path;
   return Status(Status::SUCCESS);
 }
@@ -148,7 +162,9 @@ Status StdDBMImpl<STRMAP>::Close() {
   map_.clear();
   open_ = false;
   writable_ = false;
+  open_options_ = 0;
   path_.clear();
+  timestamp_ = 0;
   return status;
 }
 
@@ -163,12 +179,18 @@ Status StdDBMImpl<STRMAP>::Process(
       const std::string_view new_value = proc->ProcessEmpty(key);
       if (new_value.data() != DBM::RecordProcessor::NOOP.data() &&
           new_value.data() != DBM::RecordProcessor::REMOVE.data()) {
+        if (update_logger_ != nullptr) {
+          update_logger_->WriteSet(key, new_value);
+        }
         map_.emplace(std::move(key_str), new_value);
       }
     } else {
       const std::string_view new_value = proc->ProcessFull(key, it->second);
       if (new_value.data() == DBM::RecordProcessor::NOOP.data()) {
       } else if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+        if (update_logger_ != nullptr) {
+          update_logger_->WriteRemove(key);
+        }
         for (auto* iterator : iterators_) {
           if (iterator->it_ == it) {
             ++iterator->it_;
@@ -176,6 +198,9 @@ Status StdDBMImpl<STRMAP>::Process(
         }
         map_.erase(it);
       } else {
+        if (update_logger_ != nullptr) {
+          update_logger_->WriteSet(key, new_value);
+        }
         it->second = new_value;
       }
     }
@@ -207,12 +232,18 @@ Status StdDBMImpl<STRMAP>::ProcessMulti(
         const std::string_view new_value = proc->ProcessEmpty(key);
         if (new_value.data() != DBM::RecordProcessor::NOOP.data() &&
             new_value.data() != DBM::RecordProcessor::REMOVE.data()) {
+          if (update_logger_ != nullptr) {
+            update_logger_->WriteSet(key, new_value);
+          }
           map_.emplace(std::move(key_str), new_value);
         }
       } else {
         const std::string_view new_value = proc->ProcessFull(key, it->second);
         if (new_value.data() == DBM::RecordProcessor::NOOP.data()) {
         } else if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+          if (update_logger_ != nullptr) {
+            update_logger_->WriteRemove(key);
+          }
           for (auto* iterator : iterators_) {
             if (iterator->it_ == it) {
               ++iterator->it_;
@@ -220,6 +251,9 @@ Status StdDBMImpl<STRMAP>::ProcessMulti(
           }
           map_.erase(it);
         } else {
+          if (update_logger_ != nullptr) {
+            update_logger_->WriteSet(key, new_value);
+          }
           it->second = new_value;
         }
       }
@@ -243,6 +277,43 @@ Status StdDBMImpl<STRMAP>::ProcessMulti(
 }
 
 template <class STRMAP>
+Status StdDBMImpl<STRMAP>::ProcessFirst(DBM::RecordProcessor* proc, bool writable) {
+  if (writable) {
+    std::lock_guard<SpinSharedMutex> lock(mutex_);
+    auto it = map_.begin();
+    if (it != map_.end()) {
+      const std::string_view new_value = proc->ProcessFull(it->first, it->second);
+      if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+        if (update_logger_ != nullptr) {
+          update_logger_->WriteRemove(it->first);
+        }
+        for (auto* iterator : iterators_) {
+          if (iterator->it_ == it) {
+            ++iterator->it_;
+          }
+        }
+        map_.erase(it);
+      } else if (new_value.data() != DBM::RecordProcessor::NOOP.data()) {
+        if (update_logger_ != nullptr) {
+          update_logger_->WriteSet(it->first, new_value);
+        }
+        it->second = new_value;
+      }
+      return Status(Status::SUCCESS);
+    }
+  } else {
+    std::shared_lock<SpinSharedMutex> lock(mutex_);
+    const auto& const_map = map_;
+    auto it = const_map.begin();
+    if (it != const_map.end()) {
+      proc->ProcessFull(it->first, it->second);
+      return Status(Status::SUCCESS);
+    }
+  }
+  return Status(Status::NOT_FOUND_ERROR);
+}
+
+template <class STRMAP>
 Status StdDBMImpl<STRMAP>::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
   if (writable) {
     std::lock_guard<SpinSharedMutex> lock(mutex_);
@@ -253,6 +324,9 @@ Status StdDBMImpl<STRMAP>::ProcessEach(DBM::RecordProcessor* proc, bool writable
       if (new_value.data() == DBM::RecordProcessor::NOOP.data()) {
         ++it;
       } else if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+        if (update_logger_ != nullptr) {
+          update_logger_->WriteRemove(it->first);
+        }
         for (auto* iterator : iterators_) {
           if (iterator->it_ == it) {
             ++iterator->it_;
@@ -260,6 +334,9 @@ Status StdDBMImpl<STRMAP>::ProcessEach(DBM::RecordProcessor* proc, bool writable
         }
         it = map_.erase(it);
       } else {
+        if (update_logger_ != nullptr) {
+          update_logger_->WriteSet(it->first, new_value);
+        }
         it->second = new_value;
         ++it;
       }
@@ -307,8 +384,21 @@ Status StdDBMImpl<STRMAP>::GetFilePath(std::string* path) {
 }
 
 template <class STRMAP>
+Status StdDBMImpl<STRMAP>::GetTimestamp(double* timestamp) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  *timestamp = timestamp_;
+  return Status(Status::SUCCESS);
+}
+
+template <class STRMAP>
 Status StdDBMImpl<STRMAP>::Clear() {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
+  if (update_logger_ != nullptr) {
+    update_logger_->WriteClear();
+  }
   map_.clear();
   CancelIterators();
   return Status(Status::SUCCESS);
@@ -347,6 +437,9 @@ template <class STRMAP>
 Status StdDBMImpl<STRMAP>::Synchronize(bool hard, DBM::FileProcessor* proc) {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
   Status status(Status::SUCCESS);
+  if (writable_ && update_logger_ != nullptr) {
+    status |= update_logger_->Synchronize(hard);
+  }
   if (open_ && writable_) {
     status |= ExportRecords();
     status |= file_->Synchronize(hard);
@@ -365,6 +458,7 @@ void StdDBMImpl<STRMAP>::Inspect(std::vector<std::pair<std::string, std::string>
   };
   if (open_) {
     Add("path", path_);
+    Add("timestamp", SPrintF("%.6f", timestamp_));
   }
   Add("num_records", ToString(map_.size()));
 }
@@ -407,6 +501,21 @@ std::unique_ptr<DBM> StdDBMImpl<StringHashMap>::MakeDBM() {
 }
 
 template <class STRMAP>
+DBM::UpdateLogger* StdDBMImpl<STRMAP>::GetUpdateLogger() {
+  return update_logger_;
+}
+
+template <class STRMAP>
+void StdDBMImpl<STRMAP>::SetUpdateLogger(DBM::UpdateLogger* update_logger) {
+  update_logger_ = update_logger;
+}
+
+template <class STRMAP>
+File* StdDBMImpl<STRMAP>::GetInternalFile() const {
+  return file_.get();
+}
+
+template <class STRMAP>
 void StdDBMImpl<STRMAP>::CancelIterators() {
   for (auto* iterator : iterators_) {
     iterator->it_ = map_.end();
@@ -424,21 +533,37 @@ Status StdDBMImpl<STRMAP>::ImportRecords() {
   std::string key_store;
   while (true) {
     std::string_view key;
-    Status status = reader.Read(&key);
+    FlatRecord::RecordType rec_type;
+    Status status = reader.Read(&key, &rec_type);
     if (status != Status::SUCCESS) {
       if (status != Status::NOT_FOUND_ERROR) {
         return status;
       }
       break;
     }
+    if (rec_type != FlatRecord::RECORD_NORMAL) {
+      if (rec_type == FlatRecord::RECORD_METADATA) {
+        const auto& meta = DeserializeStrMap(key);
+        if (StrContains(SearchMap(meta, "class", ""), "DBM")) {
+          const auto& tsexpr = SearchMap(meta, "timestamp", "");
+          if (!tsexpr.empty()) {
+            timestamp_ = StrToDouble(tsexpr);
+          }
+        }
+      }
+      continue;
+    }
     key_store = key;
     std::string_view value;
-    status = reader.Read(&value);
+    status = reader.Read(&value, &rec_type);
     if (status != Status::SUCCESS) {
       if (status != Status::NOT_FOUND_ERROR) {
         return status;
       }
       return Status(Status::BROKEN_DATA_ERROR, "odd number of records");
+    }
+    if (rec_type != FlatRecord::RECORD_NORMAL) {
+      return Status(Status::BROKEN_DATA_ERROR, "invalid metadata position");
     }
     map_.emplace(key_store, value);
   }
@@ -447,24 +572,41 @@ Status StdDBMImpl<STRMAP>::ImportRecords() {
 
 template <class STRMAP>
 Status StdDBMImpl<STRMAP>::ExportRecords() {
-  Status status = file_->Truncate(0);
+  Status status = file_->Close();
   if (status != Status::SUCCESS) {
     return status;
   }
+  const std::string export_path = path_ + ".tmp.export";
+  const int32_t export_options = File::OPEN_TRUNCATE | (open_options_ & File::OPEN_SYNC_HARD);
+  status = file_->Open(export_path, true, export_options);
+  if (status != Status::SUCCESS) {
+    file_->Open(path_, true, open_options_ & ~File::OPEN_TRUNCATE);
+    return status;
+  }
   FlatRecord rec(file_.get());
+  std::map<std::string, std::string> meta;
+  if (typeid(map_) == typeid(StringHashMap)) {
+    meta["class"] = "StdHashDBM";
+  } else {
+    meta["class"] = "StdTreeDBM";
+  }
+  meta["timestamp"] = SPrintF("%.6f", GetWallTime());
+  meta["num_records"] = ToString(map_.size());
+  status |= rec.Write(SerializeStrMap(meta), FlatRecord::RECORD_METADATA);
   auto it = map_.begin();
   while (it != map_.end()) {
-    status = rec.Write(it->first);
+    status |= rec.Write(it->first);
+    status |= rec.Write(it->second);
     if (status != Status::SUCCESS) {
-      return status;
-    }
-    status = rec.Write(it->second);
-    if (status != Status::SUCCESS) {
-      return status;
+      break;
     }
     ++it;
   }
-  return Status(Status::SUCCESS);
+  status |= file_->Close();
+  status |= RenameFile(export_path, path_);
+  RemoveFile(export_path);
+  status |= file_->Open(path_, true, open_options_ & ~File::OPEN_TRUNCATE);
+  return status;
 }
 
 template <class STRMAP>
@@ -615,6 +757,9 @@ Status StdDBMIteratorImpl<STRMAP>::Process(DBM::RecordProcessor* proc, bool writ
     const std::string_view new_value = proc->ProcessFull(it_->first, it_->second);
     if (new_value.data() == DBM::RecordProcessor::NOOP.data()) {
     } else if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+      if (dbm_->update_logger_ != nullptr) {
+        dbm_->update_logger_->WriteRemove(it_->first);
+      }
       for (auto* iterator : dbm_->iterators_) {
         if (iterator != this && iterator->it_ == it_) {
           ++iterator->it_;
@@ -622,6 +767,9 @@ Status StdDBMIteratorImpl<STRMAP>::Process(DBM::RecordProcessor* proc, bool writ
       }
       dbm_->map_.erase(it_++);
     } else {
+      if (dbm_->update_logger_ != nullptr) {
+        dbm_->update_logger_->WriteSet(it_->first, new_value);
+      }
       dbm_->map_.find(it_->first)->second = new_value;
     }
   } else {
@@ -677,9 +825,14 @@ Status StdHashDBM::Process(std::string_view key, RecordProcessor* proc, bool wri
 }
 
 Status StdHashDBM::ProcessMulti(
-      const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
-      bool writable) {
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
+    bool writable) {
   return impl_->ProcessMulti(key_proc_pairs, writable);
+}
+
+Status StdHashDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  assert(proc != nullptr);
+  return impl_->ProcessFirst(proc, writable);
 }
 
 Status StdHashDBM::ProcessEach(RecordProcessor* proc, bool writable) {
@@ -700,6 +853,11 @@ Status StdHashDBM::GetFileSize(int64_t* size) {
 Status StdHashDBM::GetFilePath(std::string* path) {
   assert(path != nullptr);
   return impl_->GetFilePath(path);
+}
+
+Status StdHashDBM::GetTimestamp(double* timestamp) {
+  assert(timestamp != nullptr);
+  return impl_->GetTimestamp(timestamp);
 }
 
 Status StdHashDBM::Clear() {
@@ -741,6 +899,18 @@ std::unique_ptr<DBM::Iterator> StdHashDBM::MakeIterator() {
 
 std::unique_ptr<DBM> StdHashDBM::MakeDBM() const {
   return impl_->MakeDBM();
+}
+
+DBM::UpdateLogger* StdHashDBM::GetUpdateLogger() const {
+  return impl_->GetUpdateLogger();
+}
+
+void StdHashDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  impl_->SetUpdateLogger(update_logger);
+}
+
+File* StdHashDBM::GetInternalFile() const {
+  return impl_->GetInternalFile();
 }
 
 StdHashDBM::Iterator::Iterator(StdHashDBMImpl* dbm_impl) {
@@ -821,9 +991,14 @@ Status StdTreeDBM::Process(std::string_view key, RecordProcessor* proc, bool wri
 }
 
 Status StdTreeDBM::ProcessMulti(
-      const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
-      bool writable) {
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
+    bool writable) {
   return impl_->ProcessMulti(key_proc_pairs, writable);
+}
+
+Status StdTreeDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  assert(proc != nullptr);
+  return impl_->ProcessFirst(proc, writable);
 }
 
 Status StdTreeDBM::ProcessEach(RecordProcessor* proc, bool writable) {
@@ -844,6 +1019,11 @@ Status StdTreeDBM::GetFileSize(int64_t* size) {
 Status StdTreeDBM::GetFilePath(std::string* path) {
   assert(path != nullptr);
   return impl_->GetFilePath(path);
+}
+
+Status StdTreeDBM::GetTimestamp(double* timestamp) {
+  assert(timestamp != nullptr);
+  return impl_->GetTimestamp(timestamp);
 }
 
 Status StdTreeDBM::Clear() {
@@ -885,6 +1065,18 @@ std::unique_ptr<DBM::Iterator> StdTreeDBM::MakeIterator() {
 
 std::unique_ptr<DBM> StdTreeDBM::MakeDBM() const {
   return impl_->MakeDBM();
+}
+
+DBM::UpdateLogger* StdTreeDBM::GetUpdateLogger() const {
+  return impl_->GetUpdateLogger();
+}
+
+void StdTreeDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  impl_->SetUpdateLogger(update_logger);
+}
+
+File* StdTreeDBM::GetInternalFile() const {
+  return impl_->GetInternalFile();
 }
 
 StdTreeDBM::Iterator::Iterator(StdTreeDBMImpl* dbm_impl) {

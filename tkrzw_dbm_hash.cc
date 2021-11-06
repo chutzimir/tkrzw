@@ -26,41 +26,42 @@
 #include "tkrzw_lib_common.h"
 #include "tkrzw_str_util.h"
 #include "tkrzw_thread_util.h"
+#include "tkrzw_time_util.h"
 
 namespace tkrzw {
 
-constexpr int32_t METADATA_SIZE = 128;
-const char META_MAGIC_DATA[] = "TkrzwHDB\n";
-constexpr int32_t META_OFFSET_CYCLIC_MAGIC_FRONT = 9;
-constexpr int32_t META_OFFSET_PKG_MAJOR_VERSION = 10;
-constexpr int32_t META_OFFSET_PKG_MINOR_VERSION = 11;
-constexpr int32_t META_OFFSET_STATIC_FLAGS = 12;
-constexpr int32_t META_OFFSET_OFFSET_WIDTH = 13;
-constexpr int32_t META_OFFSET_ALIGN_POW = 14;
-constexpr int32_t META_OFFSET_CLOSURE_FLAGS = 15;
-constexpr int32_t META_OFFSET_NUM_BUCKETS = 16;
-constexpr int32_t META_OFFSET_NUM_RECORDS = 24;
-constexpr int32_t META_OFFSET_EFF_DATA_SIZE = 32;
-constexpr int32_t META_OFFSET_FILE_SIZE = 40;
-constexpr int32_t META_OFFSET_MOD_TIME = 48;
-constexpr int32_t META_OFFSET_DB_TYPE = 56;
-constexpr int32_t META_OFFSET_OPAQUE = 62;
-constexpr int32_t META_OFFSET_CYCLIC_MAGIC_BACK = 127;
-constexpr int32_t FBP_SECTION_SIZE = 1008;
-constexpr int32_t RECORD_BASE_HEADER_SIZE = 16;
-const char RECORD_BASE_MAGIC_DATA[] = "TkrzwREC\n";
-constexpr int32_t RECHEAD_OFFSET_STATIC_FLAGS = 9;
-constexpr int32_t RECHEAD_OFFSET_OFFSET_WIDTH = 10;
-constexpr int32_t RECHEAD_OFFSET_ALIGN_POW = 11;
-constexpr int32_t RECORD_MUTEX_NUM_SLOTS = 128;
-constexpr int32_t RECORD_BASE_ALIGN = 4096;
-constexpr int32_t MIN_OFFSET_WIDTH = 3;
-constexpr int32_t MAX_OFFSET_WIDTH = 6;
-constexpr int32_t MAX_ALIGN_POW = 16;
-constexpr int64_t MAX_NUM_BUCKETS = 1099511627689LL;
-constexpr int32_t REBUILD_NONBLOCKING_MAX_TRIES = 3;
-constexpr int64_t REBUILD_BLOCKING_ALLOWANCE = 65536;
-constexpr int64_t MIN_DIO_BLOCK_SIZE = 512;
+static constexpr int32_t METADATA_SIZE = 128;
+static const char META_MAGIC_DATA[] = "TkrzwHDB\n";
+static constexpr int32_t META_OFFSET_CYCLIC_MAGIC_FRONT = 9;
+static constexpr int32_t META_OFFSET_PKG_MAJOR_VERSION = 10;
+static constexpr int32_t META_OFFSET_PKG_MINOR_VERSION = 11;
+static constexpr int32_t META_OFFSET_STATIC_FLAGS = 12;
+static constexpr int32_t META_OFFSET_OFFSET_WIDTH = 13;
+static constexpr int32_t META_OFFSET_ALIGN_POW = 14;
+static constexpr int32_t META_OFFSET_CLOSURE_FLAGS = 15;
+static constexpr int32_t META_OFFSET_NUM_BUCKETS = 16;
+static constexpr int32_t META_OFFSET_NUM_RECORDS = 24;
+static constexpr int32_t META_OFFSET_EFF_DATA_SIZE = 32;
+static constexpr int32_t META_OFFSET_FILE_SIZE = 40;
+static constexpr int32_t META_OFFSET_TIMESTAMP = 48;
+static constexpr int32_t META_OFFSET_DB_TYPE = 56;
+static constexpr int32_t META_OFFSET_OPAQUE = 62;
+static constexpr int32_t META_OFFSET_CYCLIC_MAGIC_BACK = 127;
+static constexpr int32_t FBP_SECTION_SIZE = 1008;
+static constexpr int32_t RECORD_BASE_HEADER_SIZE = 16;
+static const char RECORD_BASE_MAGIC_DATA[] = "TkrzwREC\n";
+static constexpr int32_t RECHEAD_OFFSET_STATIC_FLAGS = 9;
+static constexpr int32_t RECHEAD_OFFSET_OFFSET_WIDTH = 10;
+static constexpr int32_t RECHEAD_OFFSET_ALIGN_POW = 11;
+static constexpr int32_t RECORD_MUTEX_NUM_SLOTS = 256;
+static constexpr int32_t RECORD_BASE_ALIGN = 4096;
+static constexpr int32_t MIN_OFFSET_WIDTH = 3;
+static constexpr int32_t MAX_OFFSET_WIDTH = 6;
+static constexpr int32_t MAX_ALIGN_POW = 16;
+static constexpr int64_t MAX_NUM_BUCKETS = 1099511627689LL;
+static constexpr int32_t REBUILD_NONBLOCKING_MAX_TRIES = 3;
+static constexpr int64_t REBUILD_BLOCKING_ALLOWANCE = 65536;
+static constexpr int64_t MIN_DIO_BLOCK_SIZE = 512;
 
 enum StaticFlag : uint8_t {
   STATIC_FLAG_NONE = 0,
@@ -95,12 +96,15 @@ class HashDBMImpl final {
   Status ProcessMulti(
       const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
       bool writable);
+  Status ProcessFirst(DBM::RecordProcessor* proc, bool writable);
   Status ProcessEach(DBM::RecordProcessor* proc, bool writable);
   Status Count(int64_t* count);
   Status GetFileSize(int64_t* size);
   Status GetFilePath(std::string* path);
+  Status GetTimestamp(double* timestamp);
   Status Clear();
-  Status Rebuild(const HashDBM::TuningParameters& tuning_params, bool skip_broken_records);
+  Status Rebuild(
+      const HashDBM::TuningParameters& tuning_params, bool skip_broken_records, bool sync_hard);
   Status ShouldBeRebuilt(bool* tobe);
   Status Synchronize(bool hard, DBM::FileProcessor* proc);
   std::vector<std::pair<std::string, std::string>> Inspect();
@@ -109,9 +113,10 @@ class HashDBMImpl final {
   bool IsHealthy();
   bool IsAutoRestored();
   std::unique_ptr<DBM> MakeDBM();
-  const File* GetInternalFile();
+  DBM::UpdateLogger* GetUpdateLogger();
+  void SetUpdateLogger(DBM::UpdateLogger* update_logger);
+  File* GetInternalFile();
   int64_t GetEffectiveDataSize();
-  double GetModificationTime();
   int32_t GetDatabaseType();
   Status SetDatabaseTypeMetadata(uint32_t db_type);
   std::string GetOpaqueMetadata();
@@ -132,6 +137,7 @@ class HashDBMImpl final {
   Status ImportFromFileBackward(
       File* file, bool skip_broken_records,
       int64_t record_base, int64_t end_offset);
+  Status ValidateHashBuckets();
   Status ValidateRecords(int64_t record_base, int64_t end_offset);
   Status CheckZeroRegion(int64_t offset, int64_t end_offset);
   Status CheckHashChain(int64_t offset, const HashRecord& rec, int64_t bucket_index);
@@ -154,7 +160,8 @@ class HashDBMImpl final {
       bool readable, bool writable);
   Status GetBucketValue(int64_t bucket_index, int64_t* value);
   Status SetBucketValue(int64_t bucket_index, int64_t value);
-  Status RebuildImpl(const HashDBM::TuningParameters& tuning_params, bool skip_broken_records);
+  Status RebuildImpl(
+      const HashDBM::TuningParameters& tuning_params, bool skip_broken_records, bool sync_hard);
   Status ReadNextBucketRecords(HashDBMIteratorImpl* iter);
   Status ImportFromFileForwardImpl(
       File* file, bool skip_broken_records,
@@ -163,6 +170,7 @@ class HashDBMImpl final {
       File* file, bool skip_broken_records,
       int64_t record_base, int64_t end_offset,
       const std::string& offset_path, const std::string& dead_path);
+  Status ValidateHashBucketsImpl();
   Status ValidateRecordsImpl(int64_t record_base, int64_t end_offset,
                              int64_t* null_end_offset, int64_t* count, int64_t* eff_data_size);
 
@@ -177,6 +185,7 @@ class HashDBMImpl final {
   int32_t static_flags_;
   int32_t crc_width_;
   std::unique_ptr<Compressor> compressor_;
+  DBM::UpdateLogger* update_logger_;
   int32_t offset_width_;
   int32_t align_pow_;
   int32_t closure_flags_;
@@ -184,14 +193,13 @@ class HashDBMImpl final {
   std::atomic_int64_t num_records_;
   std::atomic_int64_t eff_data_size_;
   int64_t file_size_;
-  int64_t mod_time_;
+  int64_t timestamp_;
   int32_t db_type_;
   std::string opaque_;
   int64_t record_base_;
   IteratorList iterators_;
   FreeBlockPool fbp_;
   int32_t min_read_size_;
-  bool lock_mem_buckets_;
   bool cache_buckets_;
   std::unique_ptr<File> file_;
   SpinSharedMutex mutex_;
@@ -220,15 +228,15 @@ class HashDBMIteratorImpl final {
 HashDBMImpl::HashDBMImpl(std::unique_ptr<File> file)
     : open_(false), writable_(false), healthy_(false), auto_restored_(false), path_(),
       cyclic_magic_(0), pkg_major_version_(0), pkg_minor_version_(0),
-      static_flags_(STATIC_FLAG_NONE), crc_width_(0), compressor_(nullptr),
+      static_flags_(STATIC_FLAG_NONE), crc_width_(0),
+      compressor_(nullptr), update_logger_(nullptr),
       offset_width_(HashDBM::DEFAULT_OFFSET_WIDTH), align_pow_(HashDBM::DEFAULT_ALIGN_POW),
       closure_flags_(CLOSURE_FLAG_NONE),
       num_buckets_(HashDBM::DEFAULT_NUM_BUCKETS),
-      num_records_(0), eff_data_size_(0), file_size_(0), mod_time_(0),
+      num_records_(0), eff_data_size_(0), file_size_(0), timestamp_(0),
       db_type_(0), opaque_(),
       record_base_(0), iterators_(),
-      fbp_(HashDBM::DEFAULT_FBP_CAPACITY), min_read_size_(0),
-      lock_mem_buckets_(false), cache_buckets_(false),
+      fbp_(HashDBM::DEFAULT_FBP_CAPACITY), min_read_size_(0), cache_buckets_(false),
       file_(std::move(file)),
       mutex_(), record_mutex_(RECORD_MUTEX_NUM_SLOTS, 1, PrimaryHash),
       rebuild_mutex_() {}
@@ -264,22 +272,28 @@ Status HashDBMImpl::Open(const std::string& path, bool writable,
     file_->Close();
     return status;
   }
+  const int32_t restore_mode = tuning_params.restore_mode & 0xffff;
+  const int32_t restore_options = tuning_params.restore_mode & 0xffff0000;
   const int64_t act_file_size = file_->GetSizeSimple();
   int64_t null_end_offset = 0;
   int64_t act_count = 0;
   int64_t act_eff_data_size = 0;
   auto_restored_ = false;
-  if (writable && !healthy_ && tuning_params.restore_mode != HashDBM::RESTORE_READ_ONLY) {
-    if (tuning_params.restore_mode == HashDBM::RESTORE_NOOP) {
+  if (writable && !healthy_ && restore_mode != HashDBM::RESTORE_READ_ONLY) {
+    if (restore_mode == HashDBM::RESTORE_NOOP) {
       healthy_ = true;
       closure_flags_ |= CLOSURE_FLAG_CLOSE;
-    } else if ((static_flags_ & STATIC_FLAG_UPDATE_APPENDING) &&
-               file_size_ == act_file_size) {
+    } else if (!(restore_options & HashDBM::RESTORE_NO_SHORTCUTS) &&
+               (static_flags_ & STATIC_FLAG_UPDATE_APPENDING) &&
+               file_size_ == act_file_size &&
+               ValidateHashBucketsImpl() == Status::SUCCESS) {
       healthy_ = true;
       closure_flags_ |= CLOSURE_FLAG_CLOSE;
-    } else if (tuning_params.restore_mode == HashDBM::RESTORE_DEFAULT &&
+    } else if (!(restore_options & HashDBM::RESTORE_NO_SHORTCUTS) &&
+               restore_mode == HashDBM::RESTORE_DEFAULT &&
                (static_flags_ & STATIC_FLAG_UPDATE_IN_PLACE) &&
                file_size_ <= act_file_size &&
+               ValidateHashBucketsImpl() == Status::SUCCESS &&
                ValidateRecordsImpl(record_base_, act_file_size,
                                    &null_end_offset, &act_count, &act_eff_data_size) ==
                Status::SUCCESS) {
@@ -295,9 +309,11 @@ Status HashDBMImpl::Open(const std::string& path, bool writable,
       healthy_ = true;
       closure_flags_ |= CLOSURE_FLAG_CLOSE;
       auto_restored_ = true;
-    } else if (tuning_params.restore_mode == HashDBM::RESTORE_DEFAULT &&
+    } else if (!(restore_options & HashDBM::RESTORE_NO_SHORTCUTS) &&
+               restore_mode == HashDBM::RESTORE_DEFAULT &&
                (static_flags_ & STATIC_FLAG_UPDATE_APPENDING) &&
                file_size_ <= act_file_size &&
+               ValidateHashBucketsImpl() == Status::SUCCESS &&
                ValidateRecordsImpl(file_size_, act_file_size,
                                    &null_end_offset, &act_count, &act_eff_data_size) ==
                Status::SUCCESS) {
@@ -316,24 +332,37 @@ Status HashDBMImpl::Open(const std::string& path, bool writable,
       CloseImpl();
       file_->Close();
       const std::string tmp_path = path_ + ".tmp.restore";
-      const int64_t end_offset = tuning_params.restore_mode == HashDBM::RESTORE_SYNC ? 0 : -1;
+      const int64_t end_offset = restore_mode == HashDBM::RESTORE_SYNC ? 0 : -1;
       RemoveFile(tmp_path);
       status = HashDBM::RestoreDatabase(path_, tmp_path, end_offset);
       if (status != Status::SUCCESS) {
         RemoveFile(tmp_path);
         return status;
       }
+      if (0 && restore_options & HashDBM::RESTORE_WITH_HARDSYNC) {
+        status = SynchronizeFile(tmp_path);
+        if (status != Status::SUCCESS) {
+          RemoveFile(tmp_path);
+          return status;
+        }
+      }
       status = RenameFile(tmp_path, path_);
       if (status != Status::SUCCESS) {
         RemoveFile(tmp_path);
         return status;
       }
+      if (0 && restore_options & HashDBM::RESTORE_WITH_HARDSYNC) {
+        status = SynchronizeFile(path_);
+        if (status != Status::SUCCESS) {
+          return status;
+        }
+      }
       SetTuning(tuning_params);
-      status = CheckFileBeforeOpen(file_.get(), path, writable);
+      status = CheckFileBeforeOpen(file_.get(), path_, writable);
       if (status != Status::SUCCESS) {
         return status;
       }
-      status = file_->Open(norm_path, writable, options);
+      status = file_->Open(path_, writable, options);
       if (status != Status::SUCCESS) {
         return status;
       }
@@ -414,6 +443,61 @@ Status HashDBMImpl::ProcessMulti(
   return Status(Status::SUCCESS);
 }
 
+Status HashDBMImpl::ProcessFirst(DBM::RecordProcessor* proc, bool writable) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  if (writable) {
+    if (!writable_) {
+      return Status(Status::PRECONDITION_ERROR, "not writable database");
+    }
+    if (!healthy_) {
+      return Status(Status::PRECONDITION_ERROR, "not healthy database");
+    }
+  }
+  int64_t bucket_index = 0;
+  while (bucket_index < num_buckets_) {
+    ScopedHashLock record_lock(record_mutex_, bucket_index, writable);
+    if (record_lock.GetBucketIndex() < 0) {
+      bucket_index = 0;
+      continue;
+    }
+    int64_t current_offset = 0;
+    Status status = GetBucketValue(bucket_index, &current_offset);
+    if (status != Status::SUCCESS) {
+      return status;
+    }
+    if (current_offset != 0) {
+      std::set<std::string> dead_keys;
+      while (current_offset > 0) {
+        HashRecord rec(file_.get(), crc_width_, offset_width_, align_pow_);
+        status = rec.ReadMetadataKey(current_offset, min_read_size_);
+        if (status != Status::SUCCESS) {
+          return status;
+        }
+        current_offset = rec.GetChildOffset();
+        std::string key(rec.GetKey());
+        if (CheckSet(dead_keys, key)) {
+          continue;
+        }
+        switch (rec.GetOperationType()) {
+          case HashRecord::OP_SET:
+          case HashRecord::OP_ADD:
+            return ProcessImpl(key, bucket_index, proc, true, writable);
+          case HashRecord::OP_REMOVE:
+            dead_keys.emplace(std::move(key));
+            break;
+          default:
+            break;
+        }
+      }
+    }
+    bucket_index++;
+  }
+  return Status(Status::NOT_FOUND_ERROR);
+}
+
 Status HashDBMImpl::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
   std::shared_lock<SpinSharedMutex> lock(mutex_);
   if (!open_) {
@@ -450,8 +534,9 @@ Status HashDBMImpl::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
           }
           value = rec.GetValue();
         }
+        std::string_view new_value_orig;
         const std::string_view new_value = CallRecordProcessFull(
-            proc, key, value, compressor_.get(), &comp_data_placeholder);
+            proc, key, value, &new_value_orig, compressor_.get(), &comp_data_placeholder);
         if (new_value.data() == nullptr) {
           return Status(Status::BROKEN_DATA_ERROR, "record processing failed");
         }
@@ -497,8 +582,9 @@ Status HashDBMImpl::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
               }
               value = rec.GetValue();
             }
+            std::string_view new_value_orig;
             const std::string_view new_value = CallRecordProcessFull(
-                proc, key, value, compressor_.get(), &comp_data_placeholder);
+                proc, key, value, &new_value_orig, compressor_.get(), &comp_data_placeholder);
             if (new_value.data() == nullptr) {
               return Status(Status::BROKEN_DATA_ERROR, "record processing failed");
             }
@@ -552,6 +638,15 @@ Status HashDBMImpl::GetFilePath(std::string* path) {
   return Status(Status::SUCCESS);
 }
 
+Status HashDBMImpl::GetTimestamp(double* timestamp) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  *timestamp = timestamp_ / 1000000.0;
+  return Status(Status::SUCCESS);
+}
+
 Status HashDBMImpl::Clear() {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
   if (!open_) {
@@ -560,12 +655,17 @@ Status HashDBMImpl::Clear() {
   if (!writable_) {
     return Status(Status::PRECONDITION_ERROR, "not writable database");
   }
+  if (update_logger_ != nullptr) {
+    const Status status = update_logger_->WriteClear();
+    if (status != Status::SUCCESS) {
+      return status;
+    }
+  }
   const uint32_t static_flags = static_flags_;
   const int32_t offset_width = offset_width_;
   const int32_t align_pow = align_pow_;
   const int64_t num_buckets = num_buckets_;
   const int32_t min_read_size = min_read_size_;
-  const bool lock_mem_buckets = lock_mem_buckets_;
   const bool cache_buckets = cache_buckets_;
   const uint32_t db_type = db_type_;
   const std::string opaque = opaque_;
@@ -577,7 +677,6 @@ Status HashDBMImpl::Clear() {
   align_pow_ = align_pow;
   num_buckets_ = num_buckets;
   min_read_size_ = min_read_size;
-  lock_mem_buckets_ = lock_mem_buckets;
   cache_buckets_ = cache_buckets;
   db_type_ = db_type;
   opaque_ = opaque;
@@ -586,7 +685,7 @@ Status HashDBMImpl::Clear() {
 }
 
 Status HashDBMImpl::Rebuild(
-    const HashDBM::TuningParameters& tuning_params, bool skip_broken_records) {
+    const HashDBM::TuningParameters& tuning_params, bool skip_broken_records, bool sync_hard) {
   std::shared_lock<SpinSharedMutex> lock(mutex_);
   if (!open_) {
     return Status(Status::PRECONDITION_ERROR, "not opened database");
@@ -597,7 +696,7 @@ Status HashDBMImpl::Rebuild(
   if (!rebuild_mutex_.try_lock()) {
     return Status(Status::SUCCESS);
   }
-  const Status status = RebuildImpl(tuning_params, skip_broken_records);
+  const Status status = RebuildImpl(tuning_params, skip_broken_records, sync_hard);
   rebuild_mutex_.unlock();
   return status;
 }
@@ -640,12 +739,15 @@ Status HashDBMImpl::Synchronize(bool hard, DBM::FileProcessor* proc) {
     return Status(Status::PRECONDITION_ERROR, "not healthy database");
   }
   file_size_ = file_->GetSizeSimple();
-  mod_time_ = GetWallTime() * 1000000;
+  timestamp_ = GetWallTime() * 1000000;
   Status status(Status::SUCCESS);
+  if (update_logger_ != nullptr) {
+    status |= update_logger_->Synchronize(hard);
+  }
   if (hard) {
-    status |= file_->Synchronize(true, record_base_, 0);
+    status |= file_->Synchronize(true);
     status |= SaveMetadata(true);
-    status |= file_->Synchronize(true, 0, record_base_);
+    status |= file_->Synchronize(true, 0, METADATA_SIZE);
   } else {
     status |= SaveMetadata(true);
     status |= file_->Synchronize(false);
@@ -679,7 +781,7 @@ std::vector<std::pair<std::string, std::string>> HashDBMImpl::Inspect() {
     Add("num_records", ToString(num_records_.load()));
     Add("eff_data_size", ToString(eff_data_size_.load()));
     Add("file_size", ToString(file_->GetSizeSimple()));
-    Add("mod_time", ToString(mod_time_ / 1000000.0));
+    Add("timestamp", SPrintF("%.6f", timestamp_ / 1000000.0));
     Add("db_type", ToString(db_type_));
     Add("max_file_size", ToString(1LL << (offset_width_ * 8 + align_pow_)));
     Add("record_base", ToString(record_base_));
@@ -744,7 +846,17 @@ std::unique_ptr<DBM> HashDBMImpl::MakeDBM() {
   return std::make_unique<HashDBM>(file_->MakeFile());
 }
 
-const File* HashDBMImpl::GetInternalFile() {
+DBM::UpdateLogger* HashDBMImpl::GetUpdateLogger() {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  return update_logger_;
+}
+
+void HashDBMImpl::SetUpdateLogger(DBM::UpdateLogger* update_logger) {
+  std::lock_guard<SpinSharedMutex> lock(mutex_);
+  update_logger_ = update_logger;
+}
+
+File* HashDBMImpl::GetInternalFile() {
   return file_.get();
 }
 
@@ -754,14 +866,6 @@ int64_t HashDBMImpl::GetEffectiveDataSize() {
     return -1;
   }
   return eff_data_size_.load();
-}
-
-double HashDBMImpl::GetModificationTime() {
-  std::shared_lock<SpinSharedMutex> lock(mutex_);
-  if (!open_) {
-    return -1;
-  }
-  return mod_time_ / 1000000.0;
 }
 
 int32_t HashDBMImpl::GetDatabaseType() {
@@ -960,6 +1064,14 @@ Status HashDBMImpl::ImportFromFileBackward(
                                     offset_path, dead_path);
 }
 
+Status HashDBMImpl::ValidateHashBuckets() {
+  std::lock_guard<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  return ValidateHashBucketsImpl();
+}
+
 Status HashDBMImpl::ValidateRecords(int64_t record_base, int64_t end_offset) {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
   if (!open_) {
@@ -1038,7 +1150,6 @@ void HashDBMImpl::SetTuning(const HashDBM::TuningParameters& tuning_params) {
   } else {
     min_read_size_ = std::max(HashDBM::DEFAULT_MIN_READ_SIZE, 1 << align_pow_);
   }
-  lock_mem_buckets_ = tuning_params.lock_mem_buckets > 0;
   cache_buckets_ = tuning_params.cache_buckets > 0;
 }
 
@@ -1054,7 +1165,7 @@ Status HashDBMImpl::OpenImpl(bool writable) {
     pkg_minor_version_ = version_nums.size() > 1 ? StrToInt(version_nums[1]) : 0;
     closure_flags_ |= CLOSURE_FLAG_CLOSE;
     file_size_ = file_->GetSizeSimple();
-    mod_time_ = GetWallTime() * 1000000;
+    timestamp_ = GetWallTime() * 1000000;
     status = SaveMetadata(true);
     if (status != Status::SUCCESS) {
       return status;
@@ -1111,7 +1222,7 @@ Status HashDBMImpl::CloseImpl() {
   Status status(Status::SUCCESS);
   if (writable_ && healthy_) {
     file_size_ = file_->GetSizeSimple();
-    mod_time_ = GetWallTime() * 1000000;
+    timestamp_ = GetWallTime() * 1000000;
     status |= SaveMetadata(true);
     status |= SaveFBP();
   }
@@ -1129,13 +1240,12 @@ Status HashDBMImpl::CloseImpl() {
   num_records_.store(0);
   eff_data_size_.store(0);
   file_size_ = 0;
-  mod_time_ = 0;
+  timestamp_ = 0;
   db_type_ = 0;
   opaque_.clear();
   record_base_ = 0;
   fbp_.Clear();
   min_read_size_ = 0;
-  lock_mem_buckets_ = false;
   cache_buckets_ = false;
   return status;
 }
@@ -1147,7 +1257,7 @@ void HashDBMImpl::CancelIterators() {
 }
 
 Status HashDBMImpl::SaveMetadata(bool finish) {
-  cyclic_magic_++;
+  cyclic_magic_ = cyclic_magic_ % 255 + 1;
   char meta[METADATA_SIZE];
   std::memset(meta, 0, METADATA_SIZE);
   std::memcpy(meta, META_MAGIC_DATA, sizeof(META_MAGIC_DATA) - 1);
@@ -1166,7 +1276,7 @@ Status HashDBMImpl::SaveMetadata(bool finish) {
   WriteFixNum(meta + META_OFFSET_NUM_RECORDS, std::max<int64_t>(0, num_records_.load()), 8);
   WriteFixNum(meta + META_OFFSET_EFF_DATA_SIZE, std::max<int64_t>(0, eff_data_size_.load()), 8);
   WriteFixNum(meta + META_OFFSET_FILE_SIZE, file_size_, 8);
-  WriteFixNum(meta + META_OFFSET_MOD_TIME, mod_time_, 8);
+  WriteFixNum(meta + META_OFFSET_TIMESTAMP, timestamp_, 8);
   WriteFixNum(meta + META_OFFSET_DB_TYPE, db_type_, 4);
   const int32_t opaque_size = std::min<int32_t>(opaque_.size(), HashDBM::OPAQUE_METADATA_SIZE);
   std::memcpy(meta + META_OFFSET_OPAQUE, opaque_.data(), opaque_size);
@@ -1181,7 +1291,7 @@ Status HashDBMImpl::LoadMetadata() {
       file_.get(), &cyclic_magic_, &pkg_major_version_, &pkg_minor_version_,
       &static_flags_, &offset_width_, &align_pow_,
       &closure_flags_, &num_buckets_, &num_records,
-      &eff_data_size, &file_size_, &mod_time_,
+      &eff_data_size, &file_size_, &timestamp_,
       &db_type_, &opaque_);
   if (status != Status::SUCCESS) {
     return status;
@@ -1245,12 +1355,6 @@ Status HashDBMImpl::CheckFileBeforeOpen(File* file, const std::string& path, boo
 
 Status HashDBMImpl::TuneFileAfterOpen() {
   Status status(Status::SUCCESS);
-  if (lock_mem_buckets_) {
-    auto* mem_file = dynamic_cast<MemoryMapFile*>(file_.get());
-    if (mem_file != nullptr) {
-      status |= mem_file->LockMemory(record_base_);
-    }
-  }
   if (cache_buckets_) {
     auto* pos_file = dynamic_cast<PositionalFile*>(file_.get());
     if (pos_file != nullptr) {
@@ -1324,7 +1428,7 @@ Status HashDBMImpl::ProcessImpl(
     }
     const auto rec_key = rec.GetKey();
     if (key == rec_key) {
-      std::string_view new_value;
+      std::string_view new_value, new_value_orig;
       const bool old_is_set = rec.GetOperationType() == HashRecord::OP_SET ||
           rec.GetOperationType() == HashRecord::OP_ADD;
       std::string_view old_value = rec.GetValue();
@@ -1341,15 +1445,25 @@ Status HashDBMImpl::ProcessImpl(
           old_value = std::string_view(nullptr, old_value.size());
         }
         new_value = CallRecordProcessFull(
-            proc, key, old_value, compressor_.get(), &comp_data_placeholder);
+            proc, key, old_value, &new_value_orig, compressor_.get(), &comp_data_placeholder);
       } else {
         new_value = CallRecordProcessEmpty(
-            proc, key, compressor_.get(), &comp_data_placeholder);
+            proc, key, &new_value_orig, compressor_.get(), &comp_data_placeholder);
       }
       if (new_value.data() == nullptr) {
         return Status(Status::BROKEN_DATA_ERROR, "record processing failed");
       }
       if (new_value.data() != DBM::RecordProcessor::NOOP.data() && writable) {
+        if (update_logger_ != nullptr) {
+          if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+            status = update_logger_->WriteRemove(key);
+          } else {
+            status = update_logger_->WriteSet(key, new_value_orig);
+          }
+          if (status != Status::SUCCESS) {
+            return status;
+          }
+        }
         const int64_t child_offset = rec.GetChildOffset();
         const int32_t old_rec_size = rec.GetWholeSize();
         int32_t new_rec_size = 0;
@@ -1444,7 +1558,8 @@ Status HashDBMImpl::ProcessImpl(
           }
         } else {
           if (old_is_set) {
-            eff_data_size_.fetch_add(new_value.size() - old_value.size());
+            eff_data_size_.fetch_add(
+                static_cast<int32_t>(new_value.size()) - static_cast<int32_t>(old_value.size()));
           } else {
             num_records_.fetch_add(1);
             eff_data_size_.fetch_add(key.size() + new_value.size());
@@ -1457,13 +1572,20 @@ Status HashDBMImpl::ProcessImpl(
       current_offset = rec.GetChildOffset();
     }
   }
+  std::string_view new_value_orig;
   const std::string_view new_value = CallRecordProcessEmpty(
-      proc, key, compressor_.get(), &comp_data_placeholder);
+      proc, key, &new_value_orig, compressor_.get(), &comp_data_placeholder);
   if (new_value.data() == nullptr) {
     return Status(Status::BROKEN_DATA_ERROR, "record processing failed");
   }
   if (new_value.data() != DBM::RecordProcessor::NOOP.data() &&
       new_value.data() != DBM::RecordProcessor::REMOVE.data() && writable) {
+    if (update_logger_ != nullptr) {
+      status = update_logger_->WriteSet(key, new_value_orig);
+      if (status != Status::SUCCESS) {
+        return status;
+      }
+    }
     rec.SetData(HashRecord::OP_ADD, 0, key.data(), key.size(),
                 new_value.data(), new_value.size(), top);
     int32_t new_rec_size = rec.GetWholeSize();
@@ -1514,7 +1636,7 @@ Status HashDBMImpl::SetBucketValue(int64_t bucket_index, int64_t value) {
 }
 
 Status HashDBMImpl::RebuildImpl(
-    const HashDBM::TuningParameters& tuning_params, bool skip_broken_records) {
+    const HashDBM::TuningParameters& tuning_params, bool skip_broken_records, bool sync_hard) {
   const bool in_place = static_flags_ & STATIC_FLAG_UPDATE_IN_PLACE;
   const std::string tmp_path = path_ + ".tmp.rebuild";
   int64_t est_num_records = num_records_.load();
@@ -1558,7 +1680,6 @@ Status HashDBMImpl::RebuildImpl(
   tmp_tuning_params.fbp_capacity = HashDBM::DEFAULT_FBP_CAPACITY;
   tmp_tuning_params.min_read_size = tuning_params.min_read_size >= 0 ?
       tuning_params.min_read_size : min_read_size_;
-  tmp_tuning_params.lock_mem_buckets = 0;
   tmp_tuning_params.cache_buckets = tuning_params.cache_buckets >= 0 ?
       tuning_params.cache_buckets : cache_buckets_;
   HashDBM tmp_dbm(file_->MakeFile());
@@ -1583,6 +1704,9 @@ Status HashDBMImpl::RebuildImpl(
   } else {
     status = tmp_dbm.ImportFromFileBackward(file_.get(), skip_broken_records, -1, end_offset);
   }
+  if (sync_hard) {
+    status |= tmp_dbm.Synchronize(true);
+  }
   if (status != Status::SUCCESS) {
     CleanUp();
     return status;
@@ -1597,6 +1721,9 @@ Status HashDBMImpl::RebuildImpl(
       break;
     }
     status = tmp_dbm.ImportFromFileForward(file_.get(), false, begin_offset, end_offset);
+    if (sync_hard) {
+      status |= tmp_dbm.Synchronize(true);
+    }
     if (status != Status::SUCCESS) {
       CleanUp();
       return status;
@@ -1637,6 +1764,9 @@ Status HashDBMImpl::RebuildImpl(
       return status;
     }
     fbp_.Clear();
+    if (sync_hard) {
+      status |= tmp_file->Synchronize(true);
+    }
     status |= file_->DisablePathOperations();
     if (IS_POSIX) {
       status |= tmp_file->Rename(path_);
@@ -1644,6 +1774,16 @@ Status HashDBMImpl::RebuildImpl(
     } else {
       status |= file_->Close();
       status |= tmp_file->Rename(path_);
+    }
+    if (sync_hard) {
+      std::string real_path;
+      status |= GetRealPath(path_, &real_path);
+      if (status == Status::SUCCESS) {
+        const std::string dir_path = PathToDirectoryName(real_path);
+        if (!dir_path.empty()) {
+          status |= SynchronizeFile(dir_path);
+        }
+      }
     }
     file_ = std::move(tmp_file);
     if (tuning_params.fbp_capacity >= 0) {
@@ -1655,9 +1795,6 @@ Status HashDBMImpl::RebuildImpl(
       } else {
         min_read_size_ = std::max(HashDBM::DEFAULT_MIN_READ_SIZE, 1 << align_pow_);
       }
-    }
-    if (tuning_params.lock_mem_buckets >= 0) {
-      lock_mem_buckets_ = tuning_params.lock_mem_buckets > 0;
     }
     if (tuning_params.cache_buckets >= 0) {
       cache_buckets_ = tuning_params.cache_buckets > 0;
@@ -1941,11 +2078,70 @@ Status HashDBMImpl::ImportFromFileBackwardImpl(
   return status;
 }
 
+Status HashDBMImpl::ValidateHashBucketsImpl() {
+  Status status(Status::SUCCESS);
+  const int64_t batch_capacity = std::min<int64_t>(num_buckets_, 32 * 1024 * 1024);
+  struct Bucket {
+    int64_t index;
+    int64_t offset;
+  };
+  Bucket* batch = new Bucket[batch_capacity];
+  int64_t batch_size = 0;
+  auto ProcessBatch =
+      [&]() {
+        std::sort(batch, batch + batch_size,
+                  [](const Bucket& a, const Bucket& b) {
+                    return a.offset < b.offset;
+                  });
+        HashRecord rec(file_.get(), crc_width_, offset_width_, align_pow_);
+        for (int64_t i = 0; i < batch_size; i++) {
+          const auto& bucket = batch[i];
+          status |= rec.ReadMetadataKey(bucket.offset, min_read_size_);
+          if (status != Status::SUCCESS) {
+            break;
+          }
+          status = rec.CheckCRC();
+          if (status != Status::SUCCESS) {
+            break;
+          }
+          if (PrimaryHash(rec.GetKey(), num_buckets_) != static_cast<uint64_t>(bucket.index)) {
+            status |= Status(Status::BROKEN_DATA_ERROR, "inconsistent hash value");
+            break;
+          }
+        }
+        batch_size = 0;
+      };
+  int64_t bucket_index = 0;
+  while (bucket_index < num_buckets_) {
+    int64_t offset = 0;
+    status |= GetBucketValue(bucket_index, &offset);
+    if (status != Status::SUCCESS) {
+      break;
+    }
+    if (offset != 0) {
+      batch[batch_size] = {bucket_index, offset};
+      batch_size++;
+      if (batch_size >= batch_capacity) {
+        ProcessBatch();
+        if (status != Status::SUCCESS) {
+          break;
+        }
+      }
+    }
+    bucket_index++;
+  }
+  if (batch_size > 0 && status == Status::SUCCESS) {
+    ProcessBatch();
+  }
+  delete[] batch;
+  return status;
+}
+
 Status HashDBMImpl::ValidateRecordsImpl(
     int64_t record_base, int64_t end_offset,
     int64_t* null_end_offset, int64_t* act_count, int64_t* act_eff_data_size) {
   const bool in_place = static_flags_ & STATIC_FLAG_UPDATE_IN_PLACE;
-  *null_end_offset =-1;
+  *null_end_offset = -1;
   int64_t offset = record_base;
   HashRecord rec(file_.get(), crc_width_, offset_width_, align_pow_);
   HashRecord child_rec(file_.get(), crc_width_, offset_width_, align_pow_);
@@ -2233,9 +2429,14 @@ Status HashDBM::Remove(std::string_view key, std::string* old_value) {
 }
 
 Status HashDBM::ProcessMulti(
-    const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
     bool writable) {
   return impl_->ProcessMulti(key_proc_pairs, writable);
+}
+
+Status HashDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  assert(proc != nullptr);
+  return impl_->ProcessFirst(proc, writable);
 }
 
 Status HashDBM::ProcessEach(RecordProcessor* proc, bool writable) {
@@ -2258,12 +2459,18 @@ Status HashDBM::GetFilePath(std::string* path) {
   return impl_->GetFilePath(path);
 }
 
+Status HashDBM::GetTimestamp(double* timestamp) {
+  assert(timestamp != nullptr);
+  return impl_->GetTimestamp(timestamp);
+}
+
 Status HashDBM::Clear() {
   return impl_->Clear();
 }
 
-Status HashDBM::RebuildAdvanced(const TuningParameters& tuning_params, bool skip_broken_records) {
-  return impl_->Rebuild(tuning_params, skip_broken_records);
+Status HashDBM::RebuildAdvanced(
+    const TuningParameters& tuning_params, bool skip_broken_records, bool sync_hard) {
+  return impl_->Rebuild(tuning_params, skip_broken_records, sync_hard);
 }
 
 Status HashDBM::ShouldBeRebuilt(bool* tobe) {
@@ -2304,16 +2511,20 @@ std::unique_ptr<DBM> HashDBM::MakeDBM() const {
   return impl_->MakeDBM();
 }
 
-const File* HashDBM::GetInternalFile() const {
+DBM::UpdateLogger* HashDBM::GetUpdateLogger() const {
+  return impl_->GetUpdateLogger();
+}
+
+void HashDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  impl_->SetUpdateLogger(update_logger);
+}
+
+File* HashDBM::GetInternalFile() const {
   return impl_->GetInternalFile();
 }
 
 int64_t HashDBM::GetEffectiveDataSize() {
   return impl_->GetEffectiveDataSize();
-}
-
-double HashDBM::GetModificationTime() {
-  return impl_->GetModificationTime();
 }
 
 int32_t HashDBM::GetDatabaseType() {
@@ -2370,6 +2581,10 @@ Status HashDBM::ImportFromFileBackward(
   return impl_->ImportFromFileBackward(file, skip_broken_records, record_base, end_offset);
 }
 
+Status HashDBM::ValidateHashBuckets() {
+  return impl_->ValidateHashBuckets();
+}
+
 Status HashDBM::ValidateRecords(int64_t record_base, int64_t end_offset) {
   return impl_->ValidateRecords(record_base, end_offset);
 }
@@ -2404,12 +2619,12 @@ Status HashDBM::ReadMetadata(
     int32_t* pkg_major_version, int32_t* pkg_minor_version,
     int32_t* static_flags, int32_t* offset_width, int32_t* align_pow,
     int32_t* closure_flags, int64_t* num_buckets, int64_t* num_records,
-    int64_t* eff_data_size, int64_t* file_size, int64_t* mod_time,
+    int64_t* eff_data_size, int64_t* file_size, int64_t* timestamp,
     int32_t* db_type, std::string* opaque) {
   assert(file != nullptr && pkg_major_version != nullptr && pkg_minor_version != nullptr &&
          static_flags != nullptr && offset_width != nullptr && align_pow != nullptr &&
          closure_flags != nullptr && num_buckets != nullptr && num_records != nullptr &&
-         eff_data_size != nullptr && file_size != nullptr && mod_time != nullptr &&
+         eff_data_size != nullptr && file_size != nullptr && timestamp != nullptr &&
          db_type != nullptr && opaque != nullptr);
   int64_t act_file_size = 0;
   Status status = file->GetSize(&act_file_size);
@@ -2438,7 +2653,7 @@ Status HashDBM::ReadMetadata(
   *num_records = ReadFixNum(meta + META_OFFSET_NUM_RECORDS, 8);
   *eff_data_size = ReadFixNum(meta + META_OFFSET_EFF_DATA_SIZE, 8);
   *file_size = ReadFixNum(meta + META_OFFSET_FILE_SIZE, 8);
-  *mod_time = ReadFixNum(meta + META_OFFSET_MOD_TIME, 8);
+  *timestamp = ReadFixNum(meta + META_OFFSET_TIMESTAMP, 8);
   *db_type = ReadFixNum(meta + META_OFFSET_DB_TYPE, 4);
   *opaque = std::string(meta + META_OFFSET_OPAQUE, HashDBM::OPAQUE_METADATA_SIZE);
   const int32_t cyclic_magic_back = ReadFixNum(meta + META_OFFSET_CYCLIC_MAGIC_BACK, 1);
@@ -2641,14 +2856,14 @@ Status HashDBM::RestoreDatabase(
   int64_t old_num_records = 0;
   int64_t old_eff_data_size = 0;
   int64_t old_file_size = 0;
-  int64_t old_mod_time = 0;
+  int64_t old_timestamp = 0;
   int32_t old_db_type = 0;
   std::string old_opaque;
   if (ReadMetadata(
           &old_file, &old_cyclic_magic, &old_pkg_major_version, &old_pkg_minor_version,
           &old_static_flags, &old_offset_width, &old_align_pow,
           &old_closure_flags, &old_num_buckets, &old_num_records,
-          &old_eff_data_size, &old_file_size, &old_mod_time,
+          &old_eff_data_size, &old_file_size, &old_timestamp,
           &old_db_type, &old_opaque) == Status::SUCCESS && old_cyclic_magic >= 0) {
     if (old_static_flags & STATIC_FLAG_UPDATE_IN_PLACE)  {
       update_mode = HashDBM::UPDATE_IN_PLACE;

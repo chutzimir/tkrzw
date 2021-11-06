@@ -1,5 +1,5 @@
 /*************************************************************************************************
- * Tests for tkrzw_lib_common.h
+ * Common library features
  *
  * Copyright 2020 Google LLC
  * Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file
@@ -16,9 +16,15 @@
 
 #include <limits>
 #include <iostream>
+#include <map>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <cinttypes>
 #include <cstdlib>
@@ -244,12 +250,18 @@ inline bool CheckMap(MAP map, const typename MAP::key_type& key) {
  * @return The value of the matching record on success, or the default value on failure.
  */
 template <typename MAP>
-inline typename MAP::value_type::first_type SearchMap(
+inline typename MAP::value_type::second_type SearchMap(
     MAP map, const typename MAP::key_type& key,
     const typename MAP::value_type::second_type& default_value) {
   const auto& it = map.find(key);
   return it == map.end() ? default_value : it->second;
 }
+
+/**
+ * Gets the current processs ID.
+ * @return The current processs ID.
+ */
+int64_t GetProcessID();
 
 /**
  * Gets system information of the environment.
@@ -302,8 +314,10 @@ class Status final {
     DUPLICATION_ERROR = 10,
     /** Error that internal data are broken. */
     BROKEN_DATA_ERROR = 11,
+    /** Error caused by networking failure. */
+    NETWORK_ERROR = 12,
     /** Generic error caused by the application logic. */
-    APPLICATION_ERROR = 12,
+    APPLICATION_ERROR = 13,
   };
 
   /**
@@ -581,6 +595,7 @@ class Status final {
       case INFEASIBLE_ERROR: return "INFEASIBLE_ERROR";
       case DUPLICATION_ERROR: return "DUPLICATION_ERROR";
       case BROKEN_DATA_ERROR: return "BROKEN_DATA_ERROR";
+      case NETWORK_ERROR: return "NETWORK_ERROR";
       case APPLICATION_ERROR: return "APPLICATION_ERROR";
     }
     return "unnamed error";

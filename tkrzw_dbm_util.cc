@@ -24,7 +24,7 @@ static void PrintUsageAndDie() {
   P("Usage:\n");
   P("  %s create [common_options] [tuning_options] [options] file\n", progname);
   P("    : Creates a database file.\n");
-  P("  %s inspect [common_options] file\n", progname);
+  P("  %s inspect [common_options] file [attr]\n", progname);
   P("    : Prints inspection of a database file.\n");
   P("  %s get [common_options] file key\n", progname);
   P("    : Gets a record and prints it.\n");
@@ -32,6 +32,8 @@ static void PrintUsageAndDie() {
   P("    : Sets a record.\n");
   P("  %s remove [common_options] file key\n", progname);
   P("    : Removes a record.\n");
+  P("  %s rekey [common_options] file old_key new_key\n", progname);
+  P("    : Changes the key of a record.\n");
   P("  %s list [common_options] file\n", progname);
   P("    : Lists up records and prints them.\n");
   P("  %s rebuild [common_options] [tuning_options] file\n", progname);
@@ -53,6 +55,7 @@ static void PrintUsageAndDie() {
     " mmap-para, mmap-atom, pos-para, pos-atom. (default: mmap-para)\n");
   P("  --no_wait : Fails if the file is locked by another process.\n");
   P("  --no_lock : Omits file locking.\n");
+  P("  --sync_hard : Synchronizes the file physically when closing.\n");
   P("  --alloc_init num : The initial allocation size. (default: %lld)\n",
     File::DEFAULT_ALLOC_INIT_SIZE);
   P("  --alloc_inc num : The allocation increment factor. (default: %.1f)\n",
@@ -62,6 +65,7 @@ static void PrintUsageAndDie() {
   P("  --sync_io : Enables the synchronous I/O option of the positional access file.\n");
   P("  --padding : Enables padding at the end of the file.\n");
   P("  --pagecache : Enables the mini page cache in the process.\n");
+  P("  --multi : Calls xxxMulti methods for get, set, and remove subcommands.\n");
   P("\n");
   P("Options for the create subcommand:\n");
   P("  --truncate : Truncates an existing database file.\n");
@@ -70,22 +74,30 @@ static void PrintUsageAndDie() {
   P("  --validate : Validates records.\n");
   P("\n");
   P("Options for the set subcommand:\n");
-  P("  --no_overwrite : Fails if there's an existing record wit the same key.\n");
+  P("  --no_overwrite : Fails if there's an existing record with the same key.\n");
+  P("  --append str : Appends the value at the end after the given delimiter.\n");
+  P("  --incr num : Increments the value with the given initial value.\n");
   P("  --reducer func : Sets the reducer for the skip database:"
     " none, first, second, last, concat, concatnull, concattab, concatline, total."
     " (default: none)\n");
   P("\n");
+  P("Options for the rekey subcommand:\n");
+  P("  --no_overwrite : Fails if there's an existing record with the same key.\n");
+  P("\n");
   P("Options for the list subcommand:\n");
-  P("  --jump pattern : Jumps to the position of the pattern.\n");
-  P("  --items num : The number of items to print.\n");
+  P("  --move type : Type of movement:"
+    " first, jump, jumplower, jumplowerinc, jumpupper, jumpupperinc. (default: first)\n");
+  P("  --jump_key str : Specifies the jump key. (default: empty string)\n");
+  P("  --items num : The number of items to print. (default: 10)\n");
   P("  --escape : C-style escape is applied to the TSV data.\n");
+  P("  --keys : Prints keys only.\n");
   P("\n");
   P("Options for the rebuild subcommand:\n");
   P("  --restore : Skips broken records to restore a broken database.\n");
   P("\n");
   P("Options for the restore subcommand:\n");
-  P("  --auto str : The restore mode automatically done: none, default, sync."
-    " (default: none)\n");
+  P("  --auto str : The restore mode automatically done:"
+    " none, default, default-ns, sync, sync-ns. (default: none)\n");
   P("  --end_offset : The exclusive end offset of records to read. (default: -1)\n");
   P("  --class : The class name given to PolyDBM or ShardDBM.\n");
   P("\n");
@@ -98,6 +110,8 @@ static void PrintUsageAndDie() {
   P("  --tsv : The record file is in TSV format instead of flat record.\n");
   P("  --escape : C-style escape/unescape is applied to the TSV data.\n");
   P("  --keys : Exports keys only.\n");
+  P("  --ulog num : Uses update logs based on the timestamp.\n");
+  P("  --ulog_ids num num : Sets the server ID and the DBM index of update logs.\n");
   P("\n");
   P("Tuning options for HashDBM:\n");
   P("  --in_place : Uses in-place rather than pre-defined ones.\n");
@@ -140,7 +154,7 @@ static void PrintUsageAndDie() {
     SkipDBM::DEFAULT_MAX_LEVEL);
   P("  --sort_mem_size num : Sets the memory size used for sorting. (default: %lld)\n",
     SkipDBM::DEFAULT_SORT_MEM_SIZE);
-  P("  --insert_in_order : Inserts records in ascending order order of the key.\n");
+  P("  --insert_in_order : Inserts records in ascending order of the key.\n");
   P("\n");
   P("Options for PolyDBM and ShardDBM:\n");
   P("  --params str : Sets the parameters in \"key=value,key=value\" format.\n");
@@ -262,7 +276,7 @@ SkipDBM::ReducerType GetReducerOrDie(const std::string& reducer_name) {
 
 // Opens a database file.
 bool OpenDBM(DBM* dbm, const std::string& path, bool writable, bool create, bool truncate,
-             bool with_no_wait, bool with_no_lock,
+             bool with_no_wait, bool with_no_lock, bool with_sync_hard,
              bool is_in_place, bool is_append, int32_t record_crc, const std::string& record_comp,
              int32_t offset_width, int32_t align_pow, int64_t num_buckets,
              int32_t max_page_size, int32_t max_branches, const std::string& cmp_name,
@@ -315,7 +329,6 @@ bool OpenDBM(DBM* dbm, const std::string& path, bool writable, bool create, bool
     tuning_params.align_pow = align_pow;
     tuning_params.num_buckets = num_buckets;
     tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-    tuning_params.lock_mem_buckets = -1;
     tuning_params.cache_buckets = -1;
     const Status status = hash_dbm->OpenAdvanced(path, writable, open_options, tuning_params);
     if (status != Status::SUCCESS) {
@@ -355,7 +368,6 @@ bool OpenDBM(DBM* dbm, const std::string& path, bool writable, bool create, bool
     tuning_params.align_pow = align_pow;
     tuning_params.num_buckets = num_buckets;
     tuning_params.restore_mode = tkrzw::HashDBM::RESTORE_READ_ONLY;
-    tuning_params.lock_mem_buckets = -1;
     tuning_params.cache_buckets = -1;
     tuning_params.max_page_size = max_page_size;
     tuning_params.max_branches = max_branches;
@@ -457,9 +469,8 @@ bool RebuildDBM(DBM* dbm, bool is_in_place, bool is_append,
     tuning_params.offset_width = offset_width;
     tuning_params.align_pow = align_pow;
     tuning_params.num_buckets = num_buckets;
-    tuning_params.lock_mem_buckets = -1;
     tuning_params.cache_buckets = -1;
-    const Status status = hash_dbm->RebuildAdvanced(tuning_params, restore);
+    const Status status = hash_dbm->RebuildAdvanced(tuning_params, restore, true);
     if (status != Status::SUCCESS) {
       EPrintL("RebuildAdvanced failed: ", status);
       has_error = true;
@@ -496,11 +507,10 @@ bool RebuildDBM(DBM* dbm, bool is_in_place, bool is_append,
     tuning_params.offset_width = offset_width;
     tuning_params.align_pow = align_pow;
     tuning_params.num_buckets = num_buckets;
-    tuning_params.lock_mem_buckets = -1;
     tuning_params.cache_buckets = -1;
     tuning_params.max_page_size = max_page_size;
     tuning_params.max_branches = max_branches;
-    const Status status = tree_dbm->RebuildAdvanced(tuning_params);
+    const Status status = tree_dbm->RebuildAdvanced(tuning_params, restore, true);
     if (status != Status::SUCCESS) {
       EPrintL("RebuildAdvanced failed: ", status);
       has_error = true;
@@ -512,7 +522,7 @@ bool RebuildDBM(DBM* dbm, bool is_in_place, bool is_append,
     tuning_params.offset_width = offset_width;
     tuning_params.step_unit = step_unit;
     tuning_params.max_level = max_level;
-    const Status status = skip_dbm->RebuildAdvanced(tuning_params);
+    const Status status = skip_dbm->RebuildAdvanced(tuning_params, restore, true);
     if (status != Status::SUCCESS) {
       EPrintL("RebuildAdvanced failed: ", status);
       has_error = true;
@@ -531,10 +541,30 @@ bool RebuildDBM(DBM* dbm, bool is_in_place, bool is_append,
   return !has_error;
 }
 
+// Prints metadata of a database file.
+void PrintDBMMetadata(const char* label, DBM* dbm) {
+  PrintF("%s Number of Records: %lld\n", label, dbm->CountSimple());
+  PrintF("%s File Size: %lld\n", label, dbm->GetFileSizeSimple());
+  const auto& dbm_type = dbm->GetType();
+  if (dbm_type == typeid(HashDBM)) {
+    HashDBM* hash_dbm = dynamic_cast<HashDBM*>(dbm);
+    PrintF("%s Effective Data Size: %lld\n", label, hash_dbm->GetEffectiveDataSize());
+    PrintF("%s Number of Buckets: %lld\n", label, hash_dbm->CountBuckets());
+  }
+  if (dbm_type == typeid(TreeDBM)) {
+    TreeDBM* tree_dbm = dynamic_cast<TreeDBM*>(dbm);
+    PrintF("%s Effective Data Size: %lld\n", label, tree_dbm->GetEffectiveDataSize());
+  }
+  if (dbm_type == typeid(SkipDBM)) {
+    SkipDBM* skip_dbm = dynamic_cast<SkipDBM*>(dbm);
+    PrintF("%s Effective Data Size: %lld\n", label, skip_dbm->GetEffectiveDataSize());
+  }
+}
+
 // Processes the create subcommand.
 static int32_t ProcessCreate(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 1}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"", 1}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
@@ -555,6 +585,7 @@ static int32_t ProcessCreate(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -582,7 +613,8 @@ static int32_t ProcessCreate(int32_t argc, const char** args) {
   std::unique_ptr<DBM> dbm =
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, true, true, with_truncate, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, true, true,
+               with_truncate, with_no_wait, with_no_lock, with_sync_hard,
                is_in_place, is_append, record_crc, record_comp,
                offset_width, align_pow, num_buckets,
                max_page_size, max_branches, cmp_name,
@@ -599,11 +631,11 @@ static int32_t ProcessCreate(int32_t argc, const char** args) {
 // Processes the inspect subcommand.
 static int32_t ProcessInspect(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 1}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
-    {"--validate", 0},
+    {"--validate", 0}, {"--params", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -612,10 +644,12 @@ static int32_t ProcessInspect(int32_t argc, const char** args) {
     PrintUsageAndDie();
   }
   const std::string file_path = GetStringArgument(cmd_args, "", 0, "");
+  const std::string attr_name = GetStringArgument(cmd_args, "", 1, "");
   const std::string dbm_impl = GetStringArgument(cmd_args, "--dbm", 0, "auto");
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -624,57 +658,104 @@ static int32_t ProcessInspect(int32_t argc, const char** args) {
   const bool is_padding = CheckMap(cmd_args, "--padding");
   const bool is_pagecache = CheckMap(cmd_args, "--pagecache");
   const bool with_validate = CheckMap(cmd_args, "--validate");
+  const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
   if (file_path.empty()) {
     Die("The file path must be specified");
   }
   std::unique_ptr<DBM> dbm = MakeDBMOrDie(
       dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
       block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, false, false, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, false, false, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                -1, -1, "",
                -1, -1, -1, false,
-               "")) {
+               poly_params)) {
     return 1;
   }
-  PrintF("Inspection:\n");
-  for (const auto& meta : dbm->Inspect()) {
-    PrintL(StrCat("  ", meta.first, "=", meta.second));
+  if (attr_name.empty()) {
+    PrintF("Inspection:\n");
+    for (const auto& meta : dbm->Inspect()) {
+      PrintL(StrCat("  ", meta.first, "=", meta.second));
+    }
+    PrintF("Actual File Size: %lld\n", dbm->GetFileSizeSimple());
+    PrintF("Number of Records: %lld\n", dbm->CountSimple());
+    PrintF("Healthy: %s\n", dbm->IsHealthy() ? "true" : "false");
+    PrintF("Should be Rebuilt: %s\n", dbm->ShouldBeRebuiltSimple() ? "true" : "false");
+  } else {
+    for (const auto& meta : dbm->Inspect()) {
+      if (meta.first == attr_name) {
+        PrintL(meta.second);
+      }
+    }
   }
-  PrintF("Actual File Size: %lld\n", dbm->GetFileSizeSimple());
-  PrintF("Number of Records: %lld\n", dbm->CountSimple());
-  PrintF("Should be Rebuilt: %s\n", dbm->ShouldBeRebuiltSimple() ? "true" : "false");
   bool has_error = false;
   if (with_validate) {
-    Print("Validating records: ... ");
-    const double valid_start_time = GetWallTime();
     const auto& dbm_type = dbm->GetType();
     if (dbm_type == typeid(HashDBM)) {
       HashDBM* hash_dbm = dynamic_cast<HashDBM*>(dbm.get());
-      const Status status = hash_dbm->ValidateRecords(-1, -1);
-      if (status != Status::SUCCESS) {
+      Print("Validating hash buckets: ... ");
+      double start_time = GetWallTime();
+      Status status = hash_dbm->ValidateHashBuckets();
+      double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
+        EPrintL("ValidateRecords failed: ", status);
+        has_error = true;
+      }
+      Print("Validating records: ... ");
+      start_time = GetWallTime();
+      status = hash_dbm->ValidateRecords(-1, -1);
+      end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("ValidateRecords failed: ", status);
         has_error = true;
       }
     }
     if (dbm_type == typeid(TreeDBM)) {
       TreeDBM* tree_dbm = dynamic_cast<TreeDBM*>(dbm.get());
-      const Status status = tree_dbm->ValidateRecords(-1, -1);
-      if (status != Status::SUCCESS) {
+      Print("Validating hash buckets: ... ");
+      double start_time = GetWallTime();
+      Status status = tree_dbm->ValidateHashBuckets();
+      double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
+        EPrintL("ValidateRecords failed: ", status);
+        has_error = true;
+      }
+      Print("Validating records: ... ");
+      start_time = GetWallTime();
+      status = tree_dbm->ValidateRecords(-1, -1);
+      end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("ValidateRecords failed: ", status);
         has_error = true;
       }
     }
     if (dbm_type == typeid(SkipDBM)) {
       SkipDBM* skip_dbm = dynamic_cast<SkipDBM*>(dbm.get());
+      Print("Validating records: ... ");
+      double start_time = GetWallTime();
       const Status status = skip_dbm->ValidateRecords();
-      if (status != Status::SUCCESS) {
+      double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("ValidateRecords failed: ", status);
         has_error = true;
       }
     }
-    const double valid_end_time = GetWallTime();
-    PrintF("done (elapsed=%.6f)\n", valid_end_time - valid_start_time);
   }
   if (!CloseDBM(dbm.get())) {
     return 1;
@@ -685,10 +766,11 @@ static int32_t ProcessInspect(int32_t argc, const char** args) {
 // Processes the get subcommand.
 static int32_t ProcessGet(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 2}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
-    {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
+    {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0}, {"--multi", 0},
+    {"--params", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -702,6 +784,7 @@ static int32_t ProcessGet(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -709,27 +792,51 @@ static int32_t ProcessGet(int32_t argc, const char** args) {
   const bool is_sync_io = CheckMap(cmd_args, "--sync_io");
   const bool is_padding = CheckMap(cmd_args, "--padding");
   const bool is_pagecache = CheckMap(cmd_args, "--pagecache");
+  const bool is_multi = CheckMap(cmd_args, "--multi");
+  const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
   if (file_path.empty()) {
     Die("The file path must be specified");
+  }
+  if (!is_multi && cmd_args[""].size() != 2) {
+    Die("The key must be specified");
   }
   std::unique_ptr<DBM> dbm =
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, false, false, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, false, false, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                -1, -1, "",
                -1, -1, -1, false,
-               "")) {
+               poly_params)) {
     return 1;
   }
   bool ok = false;
-  std::string value;
-  const Status status = dbm->Get(key, &value);
-  if (status == Status::SUCCESS) {
-    PrintL(value);
-    ok = true;
+  if (is_multi) {
+    std::vector<std::string_view> keys;
+    const auto& rec_args = cmd_args[""];
+    for (int32_t i = 1; i < static_cast<int32_t>(rec_args.size()); i++) {
+      keys.emplace_back(rec_args[i]);
+    }
+    std::map<std::string, std::string> records;
+    const Status status = dbm->GetMulti(keys, &records);
+    if (status == Status::SUCCESS || status == Status::NOT_FOUND_ERROR) {
+      for (const auto& record : records) {
+        PrintL(record.first, "\t", record.second);
+      }
+      ok = true;
+    } else {
+      EPrintL("GetMulti failed: ", status);
+    }
   } else {
-    EPrintL("Get failed: ", status);
+    std::string value;
+    const Status status = dbm->Get(key, &value);
+    if (status == Status::SUCCESS) {
+      PrintL(value);
+      ok = true;
+    } else {
+      EPrintL("Get failed: ", status);
+    }
   }
   if (!CloseDBM(dbm.get())) {
     return 1;
@@ -740,11 +847,12 @@ static int32_t ProcessGet(int32_t argc, const char** args) {
 // Processes the set subcommand.
 static int32_t ProcessSet(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 3}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
-    {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
-    {"--no_overwrite", 0}, {"--reducer", 1},
+    {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0}, {"--multi", 0},
+    {"--no_overwrite", 0}, {"--append", 1}, {"--incr", 1}, {"--reducer", 1},
+    {"--params", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -759,6 +867,7 @@ static int32_t ProcessSet(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -766,27 +875,82 @@ static int32_t ProcessSet(int32_t argc, const char** args) {
   const bool is_sync_io = CheckMap(cmd_args, "--sync_io");
   const bool is_padding = CheckMap(cmd_args, "--padding");
   const bool is_pagecache = CheckMap(cmd_args, "--pagecache");
+  const bool is_multi = CheckMap(cmd_args, "--multi");
   const bool with_no_overwrite = CheckMap(cmd_args, "--no_overwrite");
+  const std::string append_delim =
+      GetStringArgument(cmd_args, "--append", 0, SkipDBM::REMOVING_VALUE);
+  const int64_t incr_init = GetIntegerArgument(cmd_args, "--incr", 0, INT64MIN);
   const std::string reducer_name = GetStringArgument(cmd_args, "--reducer", 0, "none");
+  const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
   if (file_path.empty()) {
     Die("The file path must be specified");
+  }
+  if (!is_multi && cmd_args[""].size() != 3) {
+    Die("The key and the value must be specified");
   }
   std::unique_ptr<DBM> dbm =
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, true, false, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, true, false, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                -1, -1, "",
                -1, -1, -1, false,
-               "")) {
+               poly_params)) {
     return 1;
   }
   bool ok = false;
-  const Status status = dbm->Set(key, value, !with_no_overwrite);
-  if (status == Status::SUCCESS) {
-    ok = true;
+  if (incr_init != INT64MIN) {
+    int64_t current = 0;
+    const Status status = dbm->Increment(key, StrToInt(value), &current, incr_init);
+    if (status == Status::SUCCESS) {
+      PrintL(current);
+      ok = true;
+    } else {
+      EPrintL("Increment failed: ", status);
+    }
+  } else if (append_delim != SkipDBM::REMOVING_VALUE) {
+    if (is_multi) {
+      std::map<std::string_view, std::string_view> records;
+      const auto& rec_args = cmd_args[""];
+      for (int32_t i = 1; i < static_cast<int32_t>(rec_args.size()) - 1; i += 2) {
+        records.emplace(rec_args[i], rec_args[i + 1]);
+      }
+      const Status status = dbm->AppendMulti(records, append_delim);
+      if (status == Status::SUCCESS) {
+        ok = true;
+      } else {
+        EPrintL("AppendMulti failed: ", status);
+      }
+    } else {
+      const Status status = dbm->Append(key, value, append_delim);
+      if (status == Status::SUCCESS) {
+        ok = true;
+      } else {
+        EPrintL("Append failed: ", status);
+      }
+    }
   } else {
-    EPrintL("Set failed: ", status);
+    if (is_multi) {
+      std::map<std::string_view, std::string_view> records;
+      const auto& rec_args = cmd_args[""];
+      for (int32_t i = 1; i < static_cast<int32_t>(rec_args.size()) - 1; i += 2) {
+        records.emplace(rec_args[i], rec_args[i + 1]);
+      }
+      const Status status = dbm->SetMulti(records, !with_no_overwrite);
+      if (status == Status::SUCCESS) {
+        ok = true;
+      } else {
+        EPrintL("SetMulti failed: ", status);
+      }
+    } else {
+      const Status status = dbm->Set(key, value, !with_no_overwrite);
+      if (status == Status::SUCCESS) {
+        ok = true;
+      } else {
+        EPrintL("Set failed: ", status);
+      }
+    }
   }
   const auto& dbm_type = dbm->GetType();
   if (dbm_type == typeid(SkipDBM)) {
@@ -807,10 +971,11 @@ static int32_t ProcessSet(int32_t argc, const char** args) {
 // Processes the remove subcommand.
 static int32_t ProcessRemove(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 2}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
-    {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
+    {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0}, {"--multi", 0},
+    {"--params", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -824,6 +989,7 @@ static int32_t ProcessRemove(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -831,25 +997,104 @@ static int32_t ProcessRemove(int32_t argc, const char** args) {
   const bool is_sync_io = CheckMap(cmd_args, "--sync_io");
   const bool is_padding = CheckMap(cmd_args, "--padding");
   const bool is_pagecache = CheckMap(cmd_args, "--pagecache");
+  const bool is_multi = CheckMap(cmd_args, "--multi");
+  const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
+  if (file_path.empty()) {
+    Die("The file path must be specified");
+  }
+  if (!is_multi && cmd_args[""].size() != 2) {
+    Die("The key must be specified");
+  }
+  std::unique_ptr<DBM> dbm =
+      MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
+                   block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
+  if (!OpenDBM(dbm.get(), file_path, true, false, false,
+               with_no_wait, with_no_lock, with_sync_hard,
+               false, false, 0, "", -1, -1, -1,
+               -1, -1, "",
+               -1, -1, -1, false,
+               poly_params)) {
+    return 1;
+  }
+  bool ok = false;
+  if (is_multi) {
+    std::vector<std::string_view> keys;
+    const auto& rec_args = cmd_args[""];
+    for (int32_t i = 1; i < static_cast<int32_t>(rec_args.size()); i++) {
+      keys.emplace_back(rec_args[i]);
+    }
+    const Status status = dbm->RemoveMulti(keys);
+    if (status == Status::SUCCESS || status == Status::NOT_FOUND_ERROR) {
+      ok = true;
+    } else {
+      EPrintL("RemoveMulti failed: ", status);
+    }
+  } else {
+    const Status status = dbm->Remove(key);
+    if (status == Status::SUCCESS) {
+      ok = true;
+    } else {
+      EPrintL("Remove failed: ", status);
+    }
+  }
+  if (!CloseDBM(dbm.get())) {
+    return 1;
+  }
+  return ok ? 0 : 1;
+}
+
+// Processes the rekey subcommand.
+static int32_t ProcessRekey(int32_t argc, const char** args) {
+  const std::map<std::string, int32_t>& cmd_configs = {
+    {"", 3}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
+    {"--alloc_init", 1}, {"--alloc_inc", 1},
+    {"--block_size", 1}, {"--direct_io", 0},
+    {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0}, {"--no_overwrite", 0},
+    {"--params", 1},
+  };
+  std::map<std::string, std::vector<std::string>> cmd_args;
+  std::string cmd_error;
+  if (!ParseCommandArguments(argc, args, cmd_configs, &cmd_args, &cmd_error)) {
+    EPrint("Invalid command: ", cmd_error, "\n\n");
+    PrintUsageAndDie();
+  }
+  const std::string file_path = GetStringArgument(cmd_args, "", 0, "");
+  const std::string old_key = GetStringArgument(cmd_args, "", 1, "");
+  const std::string new_key = GetStringArgument(cmd_args, "", 2, "");
+  const std::string dbm_impl = GetStringArgument(cmd_args, "--dbm", 0, "auto");
+  const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
+  const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
+  const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
+  const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
+  const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
+  const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
+  const bool is_direct_io = CheckMap(cmd_args, "--direct_io");
+  const bool is_sync_io = CheckMap(cmd_args, "--sync_io");
+  const bool is_padding = CheckMap(cmd_args, "--padding");
+  const bool is_pagecache = CheckMap(cmd_args, "--pagecache");
+  const bool with_no_overwrite = CheckMap(cmd_args, "--no_overwrite");
+  const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
   if (file_path.empty()) {
     Die("The file path must be specified");
   }
   std::unique_ptr<DBM> dbm =
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, true, false, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, true, false, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                -1, -1, "",
                -1, -1, -1, false,
-               "")) {
+               poly_params)) {
     return 1;
   }
   bool ok = false;
-  const Status status = dbm->Remove(key);
+  const Status status = dbm->Rekey(old_key, new_key, !with_no_overwrite);
   if (status == Status::SUCCESS) {
     ok = true;
   } else {
-    EPrintL("Remove failed: ", status);
+    EPrintL("Rekey failed: ", status);
   }
   if (!CloseDBM(dbm.get())) {
     return 1;
@@ -860,11 +1105,12 @@ static int32_t ProcessRemove(int32_t argc, const char** args) {
 // Processes the list subcommand.
 static int32_t ProcessList(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 1}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"", 1}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
-    {"--jump", 1}, {"--items", 1}, {"--escape", 0},
+    {"--move", 1}, {"--jump_key", 1}, {"--items", 1}, {"--escape", 0}, {"--keys", 0},
+    {"--params", 1},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -873,11 +1119,11 @@ static int32_t ProcessList(int32_t argc, const char** args) {
     PrintUsageAndDie();
   }
   const std::string file_path = GetStringArgument(cmd_args, "", 0, "");
-  const std::string key = GetStringArgument(cmd_args, "", 1, "");
   const std::string dbm_impl = GetStringArgument(cmd_args, "--dbm", 0, "auto");
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -885,24 +1131,28 @@ static int32_t ProcessList(int32_t argc, const char** args) {
   const bool is_sync_io = CheckMap(cmd_args, "--sync_io");
   const bool is_padding = CheckMap(cmd_args, "--padding");
   const bool is_pagecache = CheckMap(cmd_args, "--pagecache");
-  const std::string jump_pattern = GetStringArgument(cmd_args, "--jump", 0, "");
-  const int64_t num_items = GetIntegerArgument(cmd_args, "--items", 0, INT64MAX);
+  const std::string jump_key = GetStringArgument(cmd_args, "--jump_key", 0, "");
+  const std::string move_type = GetStringArgument(cmd_args, "--move", 0, "first");
+  const int64_t num_items = GetIntegerArgument(cmd_args, "--items", 0, 10);
   const bool with_escape = CheckMap(cmd_args, "--escape");
+  const bool keys_only = CheckMap(cmd_args, "--keys");
+  const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
   if (file_path.empty()) {
     Die("The file path must be specified");
   }
   std::unique_ptr<DBM> dbm =
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, false, false, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, false, false, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                -1, -1, "",
                -1, -1, -1, false,
-               "")) {
+               poly_params)) {
     return 1;
   }
   bool ok = true;
-  if (jump_pattern.empty() && num_items == INT64MAX) {
+  if (move_type == "first" && num_items == INT64MAX) {
     class Printer final : public DBM::RecordProcessor {
      public:
       explicit Printer(bool escape) : escape_(escape) {}
@@ -922,22 +1172,49 @@ static int32_t ProcessList(int32_t argc, const char** args) {
     }
   } else {
     auto iter = dbm->MakeIterator();
-    if (jump_pattern.empty()) {
+    bool forward = true;
+    if (move_type == "jump") {
+      const Status status = iter->Jump(jump_key);
+      if (status != Status::SUCCESS) {
+        EPrintL("Jump failed: ", status);
+        ok = false;
+      }
+    } else if (move_type == "jumplower") {
+      const Status status = iter->JumpLower(jump_key, false);
+      if (status != Status::SUCCESS) {
+        EPrintL("JumpLower failed: ", status);
+        ok = false;
+      }
+    } else if (move_type == "jumplowerinc") {
+      const Status status = iter->JumpLower(jump_key, true);
+      if (status != Status::SUCCESS) {
+        EPrintL("JumpLower failed: ", status);
+        ok = false;
+      }
+    } else if (move_type == "jumpupper") {
+      const Status status = iter->JumpUpper(jump_key, false);
+      if (status != Status::SUCCESS) {
+        EPrintL("JumpUpper failed: ", status);
+        ok = false;
+      }
+      forward = false;
+    } else if (move_type == "jumpupperinc") {
+      const Status status = iter->JumpUpper(jump_key, true);
+      if (status != Status::SUCCESS) {
+        EPrintL("JumpUpper failed: ", status);
+        ok = false;
+      }
+      forward = false;
+    } else {
       const Status status = iter->First();
       if (status != Status::SUCCESS) {
         EPrintL("First failed: ", status);
         ok = false;
       }
-    } else {
-      const Status status = iter->Jump(jump_pattern);
-      if (status != Status::SUCCESS) {
-        EPrintL("Jump failed: ", status);
-        ok = false;
-      }
     }
-    for (int64_t count = 0; count < num_items; count++) {
+    for (int64_t count = 0; ok && count < num_items; count++) {
       std::string key, value;
-      Status status = iter->Get(&key, &value);
+      Status status = iter->Get(&key, keys_only ? nullptr : &value);
       if (status != Status::SUCCESS) {
         if (status != Status::NOT_FOUND_ERROR) {
           EPrintL("Get failed: ", status);
@@ -945,10 +1222,19 @@ static int32_t ProcessList(int32_t argc, const char** args) {
         }
         break;
       }
-      const std::string& esc_key = with_escape ? StrEscapeC(key) : StrTrimForTSV(key);
-      const std::string& esc_value = with_escape ? StrEscapeC(value) : StrTrimForTSV(value, true);
-      PrintL(esc_key, "\t", esc_value);
-      status = iter->Next();
+      if (keys_only) {
+        const std::string& esc_key = with_escape ? StrEscapeC(key) : StrTrimForTSV(key);
+        PrintL(esc_key);
+      } else {
+        const std::string& esc_key = with_escape ? StrEscapeC(key) : StrTrimForTSV(key);
+        const std::string& esc_value = with_escape ? StrEscapeC(value) : StrTrimForTSV(value, true);
+        PrintL(esc_key, "\t", esc_value);
+      }
+      if (forward) {
+        status = iter->Next();
+      } else {
+        status = iter->Previous();
+      }
       if (status != Status::SUCCESS) {
         EPrintL("Next failed: ", status);
         ok = false;
@@ -965,7 +1251,7 @@ static int32_t ProcessList(int32_t argc, const char** args) {
 // Processes the rebuild subcommand.
 static int32_t ProcessRebuild(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 1}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"", 1}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
@@ -986,6 +1272,7 @@ static int32_t ProcessRebuild(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -1012,19 +1299,30 @@ static int32_t ProcessRebuild(int32_t argc, const char** args) {
   std::unique_ptr<DBM> dbm =
       MakeDBMOrDie(dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, true, false, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, true, false, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                max_page_size, max_branches, "",
                -1, -1, -1, false,
                poly_params)) {
     return 1;
   }
+  PrintDBMMetadata("Old", dbm.get());
+  const double start_time = GetWallTime();
+  Print("Optimizing the database: ... ");
   const bool ok = RebuildDBM(dbm.get(), is_in_place, is_append, record_crc, record_comp,
                              offset_width, align_pow, num_buckets,
                              max_page_size, max_branches,
                              step_unit, max_level,
                              poly_params,
                              with_restore);
+  const double end_time = GetWallTime();
+  if (ok) {
+    PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+  } else {
+    PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
+  }
+  PrintDBMMetadata("New", dbm.get());
   if (!CloseDBM(dbm.get())) {
     return 1;
   }
@@ -1065,8 +1363,14 @@ static int32_t ProcessRestore(int32_t argc, const char** args) {
   const std::string dbm_impl_mod = GetDBMImplName(dbm_impl, old_file_path);
   if (dbm_impl_mod == "hash") {
     if(auto_mode == "none") {
+      Print("Restoring the database: ... ");
+      const double start_time = GetWallTime();
       const Status status = HashDBM::RestoreDatabase(old_file_path, new_file_path, end_offset);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("RestoreDatabase failed: ", status);
         has_error = true;
       }
@@ -1075,22 +1379,38 @@ static int32_t ProcessRestore(int32_t argc, const char** args) {
       tkrzw::HashDBM::TuningParameters tuning_params;
       if (auto_mode == "default") {
         tuning_params.restore_mode = HashDBM::RESTORE_DEFAULT;
+      } else if (auto_mode == "default-ns") {
+        tuning_params.restore_mode = HashDBM::RESTORE_DEFAULT | HashDBM::RESTORE_NO_SHORTCUTS;
       } else if (auto_mode == "sync") {
         tuning_params.restore_mode = HashDBM::RESTORE_SYNC;
+      } else if (auto_mode == "sync-ns") {
+        tuning_params.restore_mode = HashDBM::RESTORE_SYNC | HashDBM::RESTORE_NO_SHORTCUTS;
       } else {
         Die("Unknown auto restore mode: ", auto_mode);
       }
+      Print("Opening the database with restoring: ... ");
+      const double start_time = GetWallTime();
       const Status status =
           dbm.OpenAdvanced(old_file_path, true, File::OPEN_NO_CREATE, tuning_params);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("OpenAdvanced failed: ", status);
         has_error = true;
       }
     }
   } else if (dbm_impl_mod == "tree") {
     if(auto_mode == "none") {
+      Print("Restoring the database: ... ");
+      const double start_time = GetWallTime();
       const Status status = TreeDBM::RestoreDatabase(old_file_path, new_file_path, end_offset);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("RestoreDatabase failed: ", status);
         has_error = true;
       }
@@ -1099,22 +1419,38 @@ static int32_t ProcessRestore(int32_t argc, const char** args) {
       tkrzw::TreeDBM::TuningParameters tuning_params;
       if (auto_mode == "default") {
         tuning_params.restore_mode = HashDBM::RESTORE_DEFAULT;
+      } else if (auto_mode == "default-ns") {
+        tuning_params.restore_mode = HashDBM::RESTORE_DEFAULT | HashDBM::RESTORE_NO_SHORTCUTS;
       } else if (auto_mode == "sync") {
         tuning_params.restore_mode = HashDBM::RESTORE_SYNC;
+      } else if (auto_mode == "sync-ns") {
+        tuning_params.restore_mode = HashDBM::RESTORE_SYNC | HashDBM::RESTORE_NO_SHORTCUTS;
       } else {
         Die("Unknown auto restore mode: ", auto_mode);
       }
+      Print("Opening the database with restoring: ... ");
+      const double start_time = GetWallTime();
       const Status status =
           dbm.OpenAdvanced(old_file_path, true, File::OPEN_NO_CREATE, tuning_params);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("OpenAdvanced failed: ", status);
         has_error = true;
       }
     }
   } else if (dbm_impl_mod == "skip") {
     if(auto_mode == "none") {
+      Print("Restoring the database: ... ");
+      const double start_time = GetWallTime();
       const Status status = SkipDBM::RestoreDatabase(old_file_path, new_file_path);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("RestoreDatabase failed: ", status);
         has_error = true;
       }
@@ -1123,23 +1459,39 @@ static int32_t ProcessRestore(int32_t argc, const char** args) {
       tkrzw::SkipDBM::TuningParameters tuning_params;
       if (auto_mode == "default") {
         tuning_params.restore_mode = SkipDBM::RESTORE_DEFAULT;
+      } else if (auto_mode == "default-ns") {
+        tuning_params.restore_mode = SkipDBM::RESTORE_DEFAULT | SkipDBM::RESTORE_NO_SHORTCUTS;
       } else if (auto_mode == "sync") {
         tuning_params.restore_mode = SkipDBM::RESTORE_SYNC;
+      } else if (auto_mode == "sync-ns") {
+        tuning_params.restore_mode = SkipDBM::RESTORE_SYNC | SkipDBM::RESTORE_NO_SHORTCUTS;
       } else {
         Die("Unknown auto restore mode: ", auto_mode);
       }
+      Print("Opening the database with restoring: ... ");
+      const double start_time = GetWallTime();
       const Status status =
           dbm.OpenAdvanced(old_file_path, true, File::OPEN_NO_CREATE, tuning_params);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("OpenAdvanced failed: ", status);
         has_error = true;
       }
     }
   } else if (dbm_impl_mod == "poly") {
     if(auto_mode == "none") {
+      Print("Restoring the database: ... ");
+      const double start_time = GetWallTime();
       const Status status = PolyDBM::RestoreDatabase(
           old_file_path, new_file_path, class_name, end_offset);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("RestoreDatabase failed: ", status);
         has_error = true;
       }
@@ -1148,18 +1500,30 @@ static int32_t ProcessRestore(int32_t argc, const char** args) {
       std::map<std::string, std::string> tuning_params =
           tkrzw::StrSplitIntoMap(poly_params, ",", "=");
       tuning_params["restore_mode"] = auto_mode;
+      Print("Opening the database with restoring: ... ");
+      const double start_time = GetWallTime();
       const Status status =
           dbm.OpenAdvanced(old_file_path, true, File::OPEN_NO_CREATE, tuning_params);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("OpenAdvanced failed: ", status);
         has_error = true;
       }
     }
   } else if (dbm_impl_mod == "shard") {
     if(auto_mode == "none") {
+      Print("Restoring the database: ... ");
+      const double start_time = GetWallTime();
       const Status status = ShardDBM::RestoreDatabase(
           old_file_path, new_file_path, class_name, end_offset);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("RestoreDatabase failed: ", status);
         has_error = true;
       }
@@ -1168,9 +1532,15 @@ static int32_t ProcessRestore(int32_t argc, const char** args) {
       std::map<std::string, std::string> tuning_params =
           tkrzw::StrSplitIntoMap(poly_params, ",", "=");
       tuning_params["restore_mode"] = auto_mode;
+      Print("Opening the database with restoring: ... ");
+      const double start_time = GetWallTime();
       const Status status =
           dbm.OpenAdvanced(old_file_path, true, File::OPEN_NO_CREATE, tuning_params);
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("OpenAdvanced failed: ", status);
         has_error = true;
       }
@@ -1201,7 +1571,7 @@ static int32_t ProcessRestore(int32_t argc, const char** args) {
 // Processes the merge subcommand.
 static int32_t ProcessMerge(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
@@ -1219,6 +1589,7 @@ static int32_t ProcessMerge(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -1242,7 +1613,8 @@ static int32_t ProcessMerge(int32_t argc, const char** args) {
   std::unique_ptr<DBM> dbm =
       MakeDBMOrDie(dbm_impl, file_impl, dest_path, alloc_init_size, alloc_increment,
                    block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), dest_path, true, true, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), dest_path, true, true, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                -1, -1, "",
                -1, -1, -1, false,
@@ -1261,9 +1633,15 @@ static int32_t ProcessMerge(int32_t argc, const char** args) {
       EPrintL("MergeSkipDatabase failed: ", status);
       has_error = true;
     }
+    Print("Synchronizing: ... ");
+    const double start_time = GetWallTime();
     status = skip_dbm->SynchronizeAdvanced(
         false, nullptr, GetReducerOrDie(reducer_name));
-    if (status != Status::SUCCESS) {
+    const double end_time = GetWallTime();
+    if (status == Status::SUCCESS) {
+      PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+    } else {
+      PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
       EPrintL("SynchronizeAdvanced failed: ", status);
       has_error = true;
     }
@@ -1277,8 +1655,14 @@ static int32_t ProcessMerge(int32_t argc, const char** args) {
         has_error = true;
         break;
       }
+      Print("Exporting: ... ");
+      const double start_time = GetWallTime();
       status = src_dbm->Export(dbm.get());
-      if (status != Status::SUCCESS) {
+      const double end_time = GetWallTime();
+      if (status == Status::SUCCESS) {
+        PrintF("ok (elapsed=%.6f)\n", end_time - start_time);
+      } else {
+        PrintF("failed (elapsed=%.6f)\n", end_time - start_time);
         EPrintL("Export failed: ", status);
         has_error = true;
         break;
@@ -1300,11 +1684,11 @@ static int32_t ProcessMerge(int32_t argc, const char** args) {
 // Processes the export subcommand.
 static int32_t ProcessExport(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 2}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"", 2}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
-    {"--tsv", 0}, {"--escape", 0}, {"--keys", 0},
+    {"--tsv", 0}, {"--escape", 0}, {"--keys", 0}, {"--ulog", 1}, {"--ulog_ids", 2},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -1318,6 +1702,7 @@ static int32_t ProcessExport(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -1328,6 +1713,9 @@ static int32_t ProcessExport(int32_t argc, const char** args) {
   const bool is_tsv = CheckMap(cmd_args, "--tsv");
   const bool with_escape = CheckMap(cmd_args, "--escape");
   const bool keys_only = CheckMap(cmd_args, "--keys");
+  const int64_t ulog_ts = GetIntegerArgument(cmd_args, "--ulog", 0, INT64MIN);
+  const int64_t ulog_server_id = GetIntegerArgument(cmd_args, "--ulog_ids", 0, 0);
+  const int64_t ulog_dbm_index = GetIntegerArgument(cmd_args, "--ulog_ids", 1, 0);
   if (file_path.empty()) {
     Die("The DBM file path must be specified");
   }
@@ -1337,20 +1725,24 @@ static int32_t ProcessExport(int32_t argc, const char** args) {
   if (file_path == rec_file_path) {
     Die("The DBM file and the record file must be different");
   }
-  std::unique_ptr<File> rec_file = MakeFileOrDie(file_impl, 0, 0);
-  Status status = rec_file->Open(rec_file_path, true);
-  if (status != Status::SUCCESS) {
-    EPrintL("Open failed: ", status);
-    return 1;
-  }
-  if (rec_file->GetSizeSimple() > 0) {
-    EPrintL("The record file is not empty");
-    return 1;
+  std::unique_ptr<File> rec_file;
+  if (ulog_ts == INT64MIN) {
+    rec_file = MakeFileOrDie(file_impl, 0, 0);
+    Status status = rec_file->Open(rec_file_path, true);
+    if (status != Status::SUCCESS) {
+      EPrintL("Open failed: ", status);
+      return 1;
+    }
+    if (rec_file->GetSizeSimple() > 0) {
+      EPrintL("The record file is not empty");
+      return 1;
+    }
   }
   std::unique_ptr<DBM> dbm = MakeDBMOrDie(
       dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
       block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, false, false, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, false, false, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                -1, -1, "",
                -1, -1, -1, false,
@@ -1358,15 +1750,37 @@ static int32_t ProcessExport(int32_t argc, const char** args) {
     return 1;
   }
   bool ok = true;
-  if (is_tsv) {
+  if (ulog_ts != INT64MIN) {
+    tkrzw::MessageQueue mq;
+    Status status = mq.Open(rec_file_path, 1LL << 30);
+    if (status != Status::SUCCESS) {
+      EPrintL("Open failed: ", status);
+      ok = false;
+    }
+    const int64_t timestamp = ulog_ts < 0 ? dbm->GetTimestampSimple() * 1000 : ulog_ts;
+    DBMUpdateLoggerMQ ulog(&mq, ulog_server_id, ulog_dbm_index, timestamp);
+    auto writer =
+        [&](std::string_view key, std::string_view value) -> std::string_view {
+          if (key.data() != DBM::RecordProcessor::NOOP.data()) {
+            ulog.WriteSet(key, value);
+          }
+          return DBM::RecordProcessor::NOOP;
+        };
+    status = dbm->ProcessEach(writer, false);
+    status = mq.Close();
+    if (status != Status::SUCCESS) {
+      EPrintL("Close failed: ", status);
+      ok = false;
+    }
+  } else if (is_tsv) {
     if (keys_only) {
-      status = tkrzw::ExportDBMKeysAsLines(dbm.get(), rec_file.get());
+      const Status status = tkrzw::ExportDBMKeysAsLines(dbm.get(), rec_file.get());
       if (status != Status::SUCCESS) {
         EPrintL("ExportDBMKeysAsLines failed: ", status);
         ok = false;
       }
     } else {
-      status = tkrzw::ExportDBMToTSV(dbm.get(), rec_file.get(), with_escape);
+      const Status status = tkrzw::ExportDBMToTSV(dbm.get(), rec_file.get(), with_escape);
       if (status != Status::SUCCESS) {
         EPrintL("ExportDBMToTSV failed: ", status);
         ok = false;
@@ -1374,13 +1788,13 @@ static int32_t ProcessExport(int32_t argc, const char** args) {
     }
   } else {
     if (keys_only) {
-      status = tkrzw::ExportDBMKeysToFlatRecords(dbm.get(), rec_file.get());
+      const Status status = tkrzw::ExportDBMKeysToFlatRecords(dbm.get(), rec_file.get());
       if (status != Status::SUCCESS) {
         EPrintL("ExportDBMKeysToFlatRecords failed: ", status);
         ok = false;
       }
     } else {
-      status = tkrzw::ExportDBMToFlatRecords(dbm.get(), rec_file.get());
+      const Status status = tkrzw::ExportDBMToFlatRecords(dbm.get(), rec_file.get());
       if (status != Status::SUCCESS) {
         EPrintL("ExportDBMToFlatRecords failed: ", status);
         ok = false;
@@ -1390,10 +1804,12 @@ static int32_t ProcessExport(int32_t argc, const char** args) {
   if (!CloseDBM(dbm.get())) {
     return 1;
   }
-  status = rec_file->Close();
-  if (status != Status::SUCCESS) {
-    EPrintL("Close failed: ", status);
-    return 1;
+  if (rec_file != nullptr) {
+    const Status status = rec_file->Close();
+    if (status != Status::SUCCESS) {
+      EPrintL("Close failed: ", status);
+      return 1;
+    }
   }
   return ok ? 0 : 1;
 }
@@ -1401,13 +1817,13 @@ static int32_t ProcessExport(int32_t argc, const char** args) {
 // Processes the import subcommand.
 static int32_t ProcessImport(int32_t argc, const char** args) {
   const std::map<std::string, int32_t>& cmd_configs = {
-    {"", 2}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0},
+    {"", 2}, {"--dbm", 1}, {"--file", 1}, {"--no_wait", 0}, {"--no_lock", 0}, {"--sync_hard", 0},
     {"--alloc_init", 1}, {"--alloc_inc", 1},
     {"--block_size", 1}, {"--direct_io", 0},
     {"--sync_io", 0}, {"--padding", 0}, {"--pagecache", 0},
     {"--sort_mem_size", 1}, {"--insert_in_order", 0},
     {"--params", 1},
-    {"--tsv", 0}, {"--escape", 0},
+    {"--tsv", 0}, {"--escape", 0}, {"--ulog", 1}, {"--ulog_ids", 2},
   };
   std::map<std::string, std::vector<std::string>> cmd_args;
   std::string cmd_error;
@@ -1421,6 +1837,7 @@ static int32_t ProcessImport(int32_t argc, const char** args) {
   const std::string file_impl = GetStringArgument(cmd_args, "--file", 0, "mmap-para");
   const bool with_no_wait = CheckMap(cmd_args, "--no_wait");
   const bool with_no_lock = CheckMap(cmd_args, "--no_lock");
+  const bool with_sync_hard = CheckMap(cmd_args, "--sync_hard");
   const int32_t alloc_init_size = GetIntegerArgument(cmd_args, "--alloc_init", 0, -1);
   const double alloc_increment = GetDoubleArgument(cmd_args, "--alloc_inc", 0, 0);
   const int64_t block_size = GetIntegerArgument(cmd_args, "--block_size", 0, 1);
@@ -1433,6 +1850,9 @@ static int32_t ProcessImport(int32_t argc, const char** args) {
   const std::string poly_params = GetStringArgument(cmd_args, "--params", 0, "");
   const bool is_tsv = CheckMap(cmd_args, "--tsv");
   const bool with_escape = CheckMap(cmd_args, "--escape");
+  const int64_t ulog_ts = GetIntegerArgument(cmd_args, "--ulog", 0, INT64MIN);
+  const int64_t ulog_server_id = GetIntegerArgument(cmd_args, "--ulog_ids", 0, INT32MIN + 1);
+  const int64_t ulog_dbm_index = GetIntegerArgument(cmd_args, "--ulog_ids", 1, INT32MIN + 1);
   if (file_path.empty()) {
     Die("The DBM file path must be specified");
   }
@@ -1442,16 +1862,20 @@ static int32_t ProcessImport(int32_t argc, const char** args) {
   if (file_path == rec_file_path) {
     Die("The DBM file and the record file must be different");
   }
-  std::unique_ptr<File> rec_file = MakeFileOrDie(file_impl, 0, 0);
-  Status status = rec_file->Open(rec_file_path, false);
-  if (status != Status::SUCCESS) {
-    EPrintL("Open failed: ", status);
-    return 1;
+  std::unique_ptr<File> rec_file;
+  if (ulog_ts == INT64MIN) {
+    rec_file = MakeFileOrDie(file_impl, 0, 0);
+    const Status status = rec_file->Open(rec_file_path, false);
+    if (status != Status::SUCCESS) {
+      EPrintL("Open failed: ", status);
+      return 1;
+    }
   }
   std::unique_ptr<DBM> dbm = MakeDBMOrDie(
       dbm_impl, file_impl, file_path, alloc_init_size, alloc_increment,
       block_size, is_direct_io, is_sync_io, is_padding, is_pagecache);
-  if (!OpenDBM(dbm.get(), file_path, true, true, false, with_no_wait, with_no_lock,
+  if (!OpenDBM(dbm.get(), file_path, true, true, false,
+               with_no_wait, with_no_lock, with_sync_hard,
                false, false, 0, "", -1, -1, -1,
                -1, -1, "",
                -1, -1, sort_mem_size, insert_in_order,
@@ -1459,14 +1883,23 @@ static int32_t ProcessImport(int32_t argc, const char** args) {
     return 1;
   }
   bool ok = true;
-  if (is_tsv) {
-    status = tkrzw::ImportDBMFromTSV(dbm.get(), rec_file.get(), with_escape);
+  if (ulog_ts != INT64MIN) {
+    const int64_t timestamp =
+        ulog_ts < 0 ? std::max<int64_t>(dbm->GetTimestampSimple() * 1000 + ulog_ts, 0) : ulog_ts;
+    const Status status = tkrzw::DBMUpdateLoggerMQ::ApplyUpdateLogFromFiles(
+        dbm.get(), rec_file_path, timestamp, ulog_server_id, ulog_dbm_index);
+    if (status != Status::SUCCESS) {
+      EPrintL("ApplyUpdateLogFromFiles failed: ", status);
+      ok = false;
+    }
+  } else if (is_tsv) {
+    const Status  status = tkrzw::ImportDBMFromTSV(dbm.get(), rec_file.get(), with_escape);
     if (status != Status::SUCCESS) {
       EPrintL("ImportDBMFromTSV failed: ", status);
       ok = false;
     }
   } else {
-    status = tkrzw::ImportDBMFromFlatRecords(dbm.get(), rec_file.get());
+    const Status status = tkrzw::ImportDBMFromFlatRecords(dbm.get(), rec_file.get());
     if (status != Status::SUCCESS) {
       EPrintL("ExportDBMToFlatRecords failed: ", status);
       ok = false;
@@ -1475,10 +1908,12 @@ static int32_t ProcessImport(int32_t argc, const char** args) {
   if (!CloseDBM(dbm.get())) {
     return 1;
   }
-  status = rec_file->Close();
-  if (status != Status::SUCCESS) {
-    EPrintL("Close failed: ", status);
-    return 1;
+  if (rec_file != nullptr) {
+    const Status status = rec_file->Close();
+    if (status != Status::SUCCESS) {
+      EPrintL("Close failed: ", status);
+      return 1;
+    }
   }
   return ok ? 0 : 1;
 }
@@ -1493,7 +1928,9 @@ int main(int argc, char** argv) {
   }
   int32_t rv = 0;
   try {
-    if (std::strcmp(args[1], "create") == 0) {
+    if (std::strcmp(args[1], "--version") == 0) {
+      tkrzw::PrintL("Tkrzw utilities ", tkrzw::PACKAGE_VERSION);
+    } else if (std::strcmp(args[1], "create") == 0) {
       rv = tkrzw::ProcessCreate(argc - 1, args + 1);
     } else if (std::strcmp(args[1], "inspect") == 0) {
       rv = tkrzw::ProcessInspect(argc - 1, args + 1);
@@ -1503,6 +1940,8 @@ int main(int argc, char** argv) {
       rv = tkrzw::ProcessSet(argc - 1, args + 1);
     } else if (std::strcmp(args[1], "remove") == 0) {
       rv = tkrzw::ProcessRemove(argc - 1, args + 1);
+    } else if (std::strcmp(args[1], "rekey") == 0) {
+      rv = tkrzw::ProcessRekey(argc - 1, args + 1);
     } else if (std::strcmp(args[1], "list") == 0) {
       rv = tkrzw::ProcessList(argc - 1, args + 1);
     } else if (std::strcmp(args[1], "rebuild") == 0) {

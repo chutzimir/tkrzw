@@ -24,6 +24,7 @@
 #include <cinttypes>
 
 #include "tkrzw_dbm.h"
+#include "tkrzw_dbm_ulog.h"
 #include "tkrzw_file.h"
 #include "tkrzw_key_comparators.h"
 #include "tkrzw_lib_common.h"
@@ -48,7 +49,7 @@ class ShardDBM final : public ParamDBM {
    * cannot be shared by multiple threads.
    */
   class Iterator final : public DBM::Iterator {
-    friend class tkrzw::ShardDBM;
+    friend class ShardDBM;
    public:
     /**
      * Destructor.
@@ -146,16 +147,25 @@ class ShardDBM final : public ParamDBM {
     /**
      * Sets the value of the current record.
      * @param value The value of the record.
+     * @param old_key The pointer to a string object to contain the old key.  If it is
+     * nullptr, it is ignored.
+     * @param old_value The pointer to a string object to contain the old value.  If it is
+     * nullptr, it is ignored.
      * @return The result status.
      */
-    Status Set(std::string_view value) override;
+    Status Set(std::string_view value, std::string* old_key = nullptr,
+               std::string* old_value = nullptr) override;
 
     /**
      * Removes the current record.
+     * @param old_key The pointer to a string object to contain the old key.  If it is
+     * nullptr, it is ignored.
+     * @param old_value The pointer to a string object to contain the old value.  If it is
+     * nullptr, it is ignored.
      * @return The result status.
      * @details If possible, the iterator moves to the next record.
      */
-    Status Remove() override;
+    Status Remove(std::string* old_key = nullptr, std::string* old_value = nullptr) override;
 
    private:
     /**
@@ -320,6 +330,18 @@ class ShardDBM final : public ParamDBM {
       std::string_view key, std::string_view value, std::string_view delim = "") override;
 
   /**
+   * Processes the first record with a processor.
+   * @param proc The pointer to the processor object.
+   * @param writable True if the processor can edit the record.
+   * @return The result status.
+   * @details If the first record exists, the ProcessFull of the processor is called.
+   * Otherwise, this method fails and no method of the processor is called.  Whereas ordered
+   * databases have efficient implementations of this method, unordered databases have
+   * inefficient implementations.
+   */
+  Status ProcessFirst(RecordProcessor* proc, bool writable) override;
+
+  /**
    * Processes multiple records with processors.
    * @param key_proc_pairs Pairs of the keys and their processor objects.
    * @param writable True if the processors can edit the records.
@@ -341,7 +363,8 @@ class ShardDBM final : public ParamDBM {
   /**
    * Compares the values of records and exchanges if the condition meets.
    * @param expected The record keys and their expected values.  If the value is nullptr, no
-   * existing record is expected.
+   * existing record is expected.  If the value is ANY_DATA, an existing record with any value is
+   * expacted.
    * @param desired The record keys and their desired values.  If the value is nullptr, the
    * record is to be removed.
    * @return The result status.  If the condition doesn't meet, INFEASIBLE_ERROR is returned.
@@ -384,6 +407,13 @@ class ShardDBM final : public ParamDBM {
    * @return The result status.
    */
   Status GetFilePath(std::string* path) override;
+
+  /**
+   * Gets the timestamp in seconds of the last modified time.
+   * @param timestamp The pointer to a double object to contain the timestamp.
+   * @return The result status.
+   */
+  Status GetTimestamp(double* timestamp) override;
 
   /**
    * Removes all records.
@@ -442,12 +472,13 @@ class ShardDBM final : public ParamDBM {
   /**
    * Copies the content of the database files to other files.
    * @param dest_path A path prefix to the destination files.
+   * @param sync_hard True to do physical synchronization with the hardware.
    * @return The result status.
    * @details Copying is done while the content is synchronized and stable.  So, this method is
    * suitable for making a backup file while running a database service.  Each shard file is
    * copied and the destination file also has the same suffix.
    */
-  Status CopyFileData(const std::string& dest_path) override;
+  Status CopyFileData(const std::string& dest_path, bool sync_hard = false) override;
 
   /**
    * Inspects the database.
@@ -492,6 +523,19 @@ class ShardDBM final : public ParamDBM {
   std::unique_ptr<DBM> MakeDBM() const override;
 
   /**
+   * Gets the logger to write all update operations.
+   * @return The update logger if it has been set or nullptr if it hasn't.
+   */
+  UpdateLogger* GetUpdateLogger() const override;
+
+  /**
+   * Sets the logger to write all update operations.
+   * @param update_logger The pointer to the update logger object.  Ownership is not taken.
+   * If it is nullptr, no logger is used.
+   */
+  void SetUpdateLogger(UpdateLogger* update_logger) override;
+
+  /**
    * Gets the pointer to the first internal database object.
    * @return The pointer to the first internal database object, or nullptr on failure.
    */
@@ -533,10 +577,16 @@ class ShardDBM final : public ParamDBM {
  private:
   /** The internal database objects. */
   std::vector<std::shared_ptr<PolyDBM>> dbms_;
+  /** The owned message queue for the update logger. */
+  std::unique_ptr<MessageQueue> ulog_mq_;
+  /** The owned update logger. */
+  std::unique_ptr<DBM::UpdateLogger> ulog_;
   /** Whether the internal databases are open. */
   bool open_;
   /** The stem name of the file paths of the internal databases. */
   std::string path_;
+  /** The logger for the second shard and later. */
+  DBMUpdateLoggerSecondShard ulog_second_;
 };
 
 }  // namespace tkrzw

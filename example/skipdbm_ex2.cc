@@ -62,10 +62,10 @@ int main(int argc, char** argv) {
   status = dbm.Close();
   if (status != Status::SUCCESS) {
     // The Close operation shouldn't fail.  So we stop if it happens.
-    Die("Set failed: ", status);
+    Die("Close failed: ", status);
   }
 
-  // Opens the exisiting database as a reader mode.
+  // Opens the existing database as a reader mode.
   status = dbm.Open("casket.tks", false);
   if (status != Status::SUCCESS) {
     // Failure of the Open operation is critical so we stop.
@@ -126,7 +126,7 @@ int main(int argc, char** argv) {
   status = dbm.Close();
   if (status != Status::SUCCESS) {
     // The Close operation shouldn't fail.  So we stop if it happens.
-    Die("Set failed: ", status);
+    Die("Close failed: ", status);
   }
 
   return 0;

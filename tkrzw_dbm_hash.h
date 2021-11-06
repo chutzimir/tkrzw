@@ -59,12 +59,12 @@ class HashDBM final : public DBM {
    * cannot be shared by multiple threads.
    */
   class Iterator final : public DBM::Iterator {
-    friend class tkrzw::HashDBM;
+    friend class HashDBM;
    public:
     /**
      * Destructor.
      */
-    virtual ~Iterator();
+    ~Iterator();
 
     /**
      * Copy and assignment are disabled.
@@ -221,6 +221,10 @@ class HashDBM final : public DBM {
     RESTORE_READ_ONLY = 2,
     /** To do nothing. */
     RESTORE_NOOP = 3,
+    /** Additional bit to not apply shortcuts. */
+    RESTORE_NO_SHORTCUTS = 1 << 16,
+    /** Additional bit to do physical synchronization. */
+    RESTORE_WITH_HARDSYNC = 1 << 17,
   };
 
   /**
@@ -274,7 +278,7 @@ class HashDBM final : public DBM {
      * parameter is not saved as a metadata of the database, it should be set each time when
      * opening the database.
      */
-    RestoreMode restore_mode = RESTORE_DEFAULT;
+    int32_t restore_mode = RESTORE_DEFAULT;
     /**
      * The capacity of the free block pool.
      * @details The free block pool is for reusing dead space of removed or moved records in
@@ -292,14 +296,6 @@ class HashDBM final : public DBM {
      * it should be set each time when opening the database.
      */
     int32_t min_read_size = -1;
-    /**
-     * Whether to lock the memory for the hash buckets.
-     * @details If positive and the underlying file class supports memory mapping, the memory
-     * region of the hash buckets is locked in order not to be swapped out.  As this parameter
-     * is not saved as a metadata of the database, it should be set each time when opening the
-     * database.
-     */
-    int32_t lock_mem_buckets = -1;
     /**
      * Whether to cache the hash buckets on memory.
      * @details If positive and the underlying file class supports caching, the file region of
@@ -329,7 +325,7 @@ class HashDBM final : public DBM {
   /**
    * Destructor.
    */
-  virtual ~HashDBM();
+  ~HashDBM();
 
   /**
    * Copy and assignment are disabled.
@@ -433,6 +429,19 @@ class HashDBM final : public DBM {
       bool writable) override;
 
   /**
+   * Processes the first record with a processor.
+   * @param proc The pointer to the processor object.
+   * @param writable True if the processor can edit the record.
+   * @return The result status.
+   * @details Precondition: The database is opened.  The writable parameter should be
+   * consistent to the open mode.
+   * @details If the first record exists, the ProcessFull of the processor is called.
+   * Otherwise, this method fails and no method of the processor is called.  This method can be
+   * slow because it can scan all buckets.
+   */
+  Status ProcessFirst(RecordProcessor* proc, bool writable) override;
+
+  /**
    * Processes each and every record in the database with a processor.
    * @param proc The pointer to the processor object.
    * @param writable True if the processor can edit the record.
@@ -470,6 +479,16 @@ class HashDBM final : public DBM {
   Status GetFilePath(std::string* path) override;
 
   /**
+   * Gets the timestamp in seconds of the last modified time.
+   * @param timestamp The pointer to a double object to contain the timestamp.
+   * @return The result status.
+   * @details Precondition: The database is opened.
+   * @details The timestamp is updated when the database opened in the writable mode is closed
+   * or synchronized, even if no updating opertion is done.
+   */
+  Status GetTimestamp(double* timestamp) override;
+
+  /**
    * Removes all records.
    * @return The result status.
    * @details Precondition: The database is opened as writable.
@@ -493,6 +512,8 @@ class HashDBM final : public DBM {
    * parameter means that the current setting is succeeded or calculated implicitly.
    * @param skip_broken_records If true, the operation continues even if there are broken records
    * which can be skipped.
+   * @param sync_hard True to do physical synchronization with the hardware before finishing the
+   * rebuilt file.
    * @return The result status.
    * @details Precondition: The database is opened as writable.
    * @details Rebuilding a database is useful to reduce the size of the file by solving
@@ -500,7 +521,7 @@ class HashDBM final : public DBM {
    */
   Status RebuildAdvanced(
       const TuningParameters& tuning_params = TuningParameters(),
-      bool skip_broken_records = false);
+      bool skip_broken_records = false, bool sync_hard = false);
 
   /**
    * Checks whether the database should be rebuilt.
@@ -575,12 +596,25 @@ class HashDBM final : public DBM {
   std::unique_ptr<DBM> MakeDBM() const override;
 
   /**
+   * Gets the logger to write all update operations.
+   * @return The update logger if it has been set or nullptr if it hasn't.
+   */
+  UpdateLogger* GetUpdateLogger() const override;
+
+  /**
+   * Sets the logger to write all update operations.
+   * @param update_logger The pointer to the update logger object.  Ownership is not taken.
+   * If it is nullptr, no logger is used.
+   */
+  void SetUpdateLogger(UpdateLogger* update_logger) override;
+
+  /**
    * Gets the pointer to the internal file object.
    * @return The pointer to the internal file object.
    * @details Accessing the internal file viorates encapsulation policy.  This should be used
    * only for testing and debugging.
    */
-  const File* GetInternalFile() const;
+  File* GetInternalFile() const;
 
   /**
    * Gets the effective data size.
@@ -590,13 +624,6 @@ class HashDBM final : public DBM {
    * figure might deviate if auto restore happens.
    */
   int64_t GetEffectiveDataSize();
-
-  /**
-   * Gets the last modification time of the database.
-   * @return The last modification time of the UNIX epoch, or -1 on failure.
-   * @details Precondition: The database is opened.
-   */
-  double GetModificationTime();
 
   /**
    * Gets the database type
@@ -721,6 +748,12 @@ class HashDBM final : public DBM {
       int64_t record_base, int64_t end_offset);
 
   /**
+   * Validate all buckets in the hash table.
+   * @return The result status.
+   */
+  Status ValidateHashBuckets();
+
+  /**
    * Validates records in a region.
    * @param record_base The beginning offset of records to check.  Negative means the beginning
    * of the record section.  0 means the size when the database is synched or closed properly.
@@ -778,14 +811,14 @@ class HashDBM final : public DBM {
   /**
    * Gets the record CRC width from the static flags.
    * @param static_flags The static flags.
-   * @return the record CRC width.
+   * @return The record CRC width.
    */
   static int32_t GetCRCWidthFromStaticFlags(int32_t static_flags);
 
   /**
    * Makes the compressor from the static flags.
    * @param static_flags The static flags.
-   * @return the compressor object or nullptr for no compression.
+   * @return The compressor object or nullptr for no compression.
    */
   static std::unique_ptr<Compressor> MakeCompressorFromStaticFlags(int32_t static_flags);
 
@@ -809,7 +842,7 @@ class HashDBM final : public DBM {
 
  private:
   /** Pointer to the actual implementation. */
-  class HashDBMImpl* impl_;
+  HashDBMImpl* impl_;
 };
 
 }  // namespace tkrzw

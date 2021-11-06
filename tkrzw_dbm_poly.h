@@ -26,6 +26,7 @@
 #include "tkrzw_dbm.h"
 #include "tkrzw_file.h"
 #include "tkrzw_lib_common.h"
+#include "tkrzw_message_queue.h"
 #include "tkrzw_str_util.h"
 
 namespace tkrzw {
@@ -90,7 +91,7 @@ class PolyDBM final : public ParamDBM {
    * cannot be shared by multiple threads.
    */
   class Iterator final : public DBM::Iterator {
-    friend class tkrzw::PolyDBM;
+    friend class PolyDBM;
    public:
     /**
      * Destructor.
@@ -206,19 +207,28 @@ class PolyDBM final : public ParamDBM {
     /**
      * Sets the value of the current record.
      * @param value The value of the record.
+     * @param old_key The pointer to a string object to contain the old key.  If it is
+     * nullptr, it is ignored.
+     * @param old_value The pointer to a string object to contain the old value.  If it is
+     * nullptr, it is ignored.
      * @return The result status.
      */
-    Status Set(std::string_view value) override {
-      return iter_->Set(value);
+    Status Set(std::string_view value, std::string* old_key = nullptr,
+               std::string* old_value = nullptr) override {
+      return iter_->Set(value, old_key, old_value);
     }
 
     /**
      * Removes the current record.
+     * @param old_key The pointer to a string object to contain the old key.  If it is
+     * nullptr, it is ignored.
+     * @param old_value The pointer to a string object to contain the old value.  If it is
+     * nullptr, it is ignored.
      * @return The result status.
      * @details If possible, the iterator moves to the next record.
      */
-    Status Remove() override {
-      return iter_->Remove();
+    Status Remove(std::string* old_key = nullptr, std::string* old_value = nullptr) override {
+      return iter_->Remove(old_key, old_value);
     }
 
    private:
@@ -294,10 +304,11 @@ class PolyDBM final : public ParamDBM {
    *   - restore_mode (string): How to restore the database file: "RESTORE_SYNC" to restore to
    *     the last synchronized state, "RESTORE_READ_ONLY" to make the database read-only, or
    *     "RESTORE_NOOP" to do nothing.  By default, as many records as possible are restored.
+   *     Appending ":RESTORE_NO_SHORTCUTS" is to not apply shortcuts.  Appending
+   *     ":RESTORE_WITH_HARDSYNC" is do physical synchronization.
    *   - fbp_capacity (int): The capacity of the free block pool.
    *   - min_read_size (int): The minimum reading size to read a record.
-   *   - lock_mem_buckets (int): Positive to lock the memory for the hash buckets.
-   *   - cache_buckets (int): Positive to cache the hash buckets on memory.
+   *   - cache_buckets (bool): True to cache the hash buckets on memory.
    * @details For TreeDBM, all optional parameters for HashDBM are available.  In addition,
    * these optional parameters are supported.
    *   - max_page_size (int): The maximum size of a page.
@@ -315,6 +326,8 @@ class PolyDBM final : public ParamDBM {
    *   - restore_mode (string): How to restore the database file: "RESTORE_SYNC" to restore to
    *     the last synchronized state, "RESTORE_READ_ONLY" to make the database read-only, or
    *     "RESTORE_NOOP" to do nothing.  By default, as many records as possible are restored.
+   *     Appending ":RESTORE_NO_SHORTCUTS" is to not apply shortcuts.  Appending
+   *     ":RESTORE_WITH_HARDSYNC" is do physical synchronization.
    *   - sort_mem_size (int): The memory size used for sorting to build the database in the
    *     at-random mode.
    *   - insert_in_order (bool): If true, records are assumed to be inserted in ascending
@@ -327,6 +340,13 @@ class PolyDBM final : public ParamDBM {
    * @details For CacheDBM, these optional parameters are supported.
    *   - cap_rec_num (int): The maximum number of records.
    *   - cap_mem_size (int): The total memory size to use.
+   * @details All databases support taking update logs into files.  It is enabled by setting the
+   * prefix of update log files.
+   *   - ulog_prefix (str): The prefix of the update log files.
+   *   - ulog_max_file_size (num): The maximum file size of each update log file.  By default,
+   *     it is 1GiB.
+   *   - ulog_server_id (num): The server ID attached to each log.  By default, it is 0.
+   *   - ulog_dbm_index (num): The DBM index attached to each log.  By default, it is 0.
    * @details For the file "PositionalParallelFile" and "PositionalAtomicFile", these optional
    * parameters are supported.
    *   - block_size (int): The block size to which all blocks should be aligned.
@@ -399,12 +419,22 @@ class PolyDBM final : public ParamDBM {
       std::string_view key, std::string_view value, std::string_view delim = "") override;
 
   /**
+   * Processes the first record with a processor.
+   * @param proc The pointer to the processor object.
+   * @param writable True if the processor can edit the record.
+   * @return The result status.
+   * @details If the first record exists, the ProcessFull of the processor is called.
+   * Otherwise, this method fails and no method of the processor is called.  Whereas ordered
+   * databases have efficient implementations of this method, unordered databases have
+   * inefficient implementations.
+   */
+  Status ProcessFirst(RecordProcessor* proc, bool writable) override;
+
+  /**
    * Processes multiple records with processors.
    * @param key_proc_pairs Pairs of the keys and their processor objects.
    * @param writable True if the processors can edit the records.
    * @return The result status.
-   * @details Precondition: The database is opened.  The writable parameter should be
-   * consistent to the open mode.
    * @details If the specified record exists, the ProcessFull of the processor is called.
    * Otherwise, the ProcessEmpty of the processor is called.
    */
@@ -445,6 +475,13 @@ class PolyDBM final : public ParamDBM {
   Status GetFilePath(std::string* path) override;
 
   /**
+   * Gets the timestamp in seconds of the last modified time.
+   * @param timestamp The pointer to a double object to contain the timestamp.
+   * @return The result status.
+   */
+  Status GetTimestamp(double* timestamp) override;
+
+  /**
    * Removes all records.
    * @return The result status.
    */
@@ -463,6 +500,12 @@ class PolyDBM final : public ParamDBM {
    * @param params Optional parameters.
    * @return The result status.
    * @details Tuning options can be given by the optional parameters, as with the Open method.
+   * A unset parameter means that the current setting is succeeded or calculated implicitly.
+   * In addition, HashDBM, TreeDBM, and SkipDBM supports the following parameters.
+   *   - skip_broken_records (bool): If true, the operation continues even if there are broken
+   *     records which can be skipped.
+   *   - sync_hard (bool): If true, physical synchronization with the hardware is done before
+   *     finishing the rebuilt file.
    */
   Status RebuildAdvanced(const std::map<std::string, std::string>& params = {}) override;
 
@@ -544,6 +587,19 @@ class PolyDBM final : public ParamDBM {
   std::unique_ptr<DBM> MakeDBM() const override;
 
   /**
+   * Gets the logger to write all update operations.
+   * @return The update logger if it has been set or nullptr if it hasn't.
+   */
+  UpdateLogger* GetUpdateLogger() const override;
+
+  /**
+   * Sets the logger to write all update operations.
+   * @param update_logger The pointer to the update logger object.  Ownership is not taken.
+   * If it is nullptr, no logger is used.
+   */
+  void SetUpdateLogger(UpdateLogger* update_logger) override;
+
+  /**
    * Gets the pointer to the internal database object.
    * @return The pointer to the internal database object, or nullptr on failure.
    */
@@ -566,6 +622,10 @@ class PolyDBM final : public ParamDBM {
  private:
   /** The internal database object. */
   std::unique_ptr<DBM> dbm_;
+  /** The owned message queue for the update logger. */
+  std::unique_ptr<MessageQueue> ulog_mq_;
+  /** The owned update logger. */
+  std::unique_ptr<DBM::UpdateLogger> ulog_;
   /** Whether the internal database is open. */
   bool open_;
 };

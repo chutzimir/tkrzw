@@ -35,7 +35,7 @@ namespace tkrzw {
 static const char* const DUMMY_MAP = "[TKRZW_DUMMY_MAP]";
 
 class MemoryMapParallelFileImpl final {
-  friend class MemoryMapParallelFileZoneImpl;
+  friend class MemoryMapParallelFile::Zone;
  public:
   MemoryMapParallelFileImpl();
   ~MemoryMapParallelFileImpl();
@@ -50,6 +50,7 @@ class MemoryMapParallelFileImpl final {
   Status GetPath(std::string* path);
   Status Rename(const std::string& new_path);
   Status DisablePathOperations();
+  bool IsOpen();
 
  private:
   Status AllocateSpace(int64_t min_size);
@@ -65,23 +66,6 @@ class MemoryMapParallelFileImpl final {
   int64_t alloc_init_size_;
   double alloc_inc_factor_;
   SpinSharedMutex mutex_;
-};
-
-class MemoryMapParallelFileZoneImpl final {
- public:
-  MemoryMapParallelFileZoneImpl(
-      MemoryMapParallelFileImpl* file, bool writable, int64_t off, size_t size, Status* status);
-  ~MemoryMapParallelFileZoneImpl();
-  void SetLockedMutex(SpinSharedMutex* mutex);
-  int64_t Offset() const;
-  char* Pointer() const;
-  size_t Size() const;
-
- private:
-  MemoryMapParallelFileImpl* file_;
-  int64_t off_;
-  size_t size_;
-  bool writable_;
 };
 
 MemoryMapParallelFileImpl::MemoryMapParallelFileImpl() :
@@ -162,7 +146,8 @@ Status MemoryMapParallelFileImpl::Open(
   DWORD mprot = PAGE_READONLY;
   DWORD vmode = FILE_MAP_READ;
   if (writable) {
-    map_size = std::max(map_size, alloc_init_size_);
+    map_size = std::max<int64_t>(1, std::max(map_size, alloc_init_size_));
+    map_size = AlignNumber(map_size, PAGE_SIZE);
     mprot = PAGE_READWRITE;
     vmode = FILE_MAP_WRITE;
   }
@@ -209,6 +194,14 @@ Status MemoryMapParallelFileImpl::Close() {
 
   // Unmaps the memory.
   if (map_ != DUMMY_MAP) {
+    if (writable_ && (open_options_ & File::OPEN_SYNC_HARD)) {
+      if (!FlushViewOfFile(map_, map_size_.load())) {
+        status |= GetSysErrorStatus("MapViewOfFile", GetLastError());
+      }
+      if (!FlushFileBuffers(file_handle_)) {
+        status |= GetSysErrorStatus("FlushFileBuffers", GetLastError());
+      }
+    }
     if (!UnmapViewOfFile(map_)) {
       status |= GetSysErrorStatus("UnmapViewOfFile", GetLastError());
     }
@@ -282,6 +275,9 @@ Status MemoryMapParallelFileImpl::TruncateFakely(int64_t size) {
   if (file_handle_ == nullptr) {
     return Status(Status::PRECONDITION_ERROR, "not opened file");
   }
+  if (size > map_size_.load()) {
+    return Status(Status::INFEASIBLE_ERROR, "unable to increase the file size");
+  }
   file_size_.store(size);
   return Status(Status::SUCCESS);
 }
@@ -294,9 +290,19 @@ Status MemoryMapParallelFileImpl::Synchronize(bool hard, int64_t off, int64_t si
     return Status(Status::PRECONDITION_ERROR, "not writable file");
   }
   std::lock_guard<SpinSharedMutex> lock(mutex_);
-  Status status(Status::SUCCESS);
-  map_size_.store(file_size_.load());
-  status |= TruncateFileInternally(file_handle_, map_size_.load());
+  if (file_size_.load() != map_size_.load()) {
+    const int64_t new_map_size = std::max<int64_t>(1, file_size_.load());
+    const Status status = RemapMemory(file_handle_, new_map_size, &map_handle_, &map_);
+    if (status != Status::SUCCESS) {
+      map_handle_ = nullptr;
+      map_ = nullptr;
+      CloseHandle(file_handle_);
+      file_handle_ = nullptr;
+      return status;
+    }
+    map_size_.store(new_map_size);
+  }
+  Status status = TruncateFileInternally(file_handle_, file_size_.load());
   if (hard) {
     if (!FlushViewOfFile(map_, map_size_.load())) {
       status |= GetSysErrorStatus("MapViewOfFile", GetLastError());
@@ -362,6 +368,10 @@ Status MemoryMapParallelFileImpl::DisablePathOperations() {
   return Status(Status::SUCCESS);
 }
 
+bool MemoryMapParallelFileImpl::IsOpen() {
+  return file_handle_ != nullptr;
+}
+
 Status MemoryMapParallelFileImpl::AllocateSpace(int64_t min_size) {
   if (min_size <= map_size_.load()) {
     return Status(Status::SUCCESS);
@@ -389,9 +399,142 @@ Status MemoryMapParallelFileImpl::AllocateSpace(int64_t min_size) {
   return Status(Status::SUCCESS);
 }
 
-MemoryMapParallelFileZoneImpl::MemoryMapParallelFileZoneImpl(
-    MemoryMapParallelFileImpl* file, bool writable, int64_t off, size_t size, Status* status)
-    : file_(nullptr), off_(-1), size_(0), writable_(writable) {
+MemoryMapParallelFile::MemoryMapParallelFile() {
+  impl_ = new MemoryMapParallelFileImpl();
+}
+
+MemoryMapParallelFile::~MemoryMapParallelFile() {
+  delete impl_;
+}
+
+Status MemoryMapParallelFile::Open(const std::string& path, bool writable, int32_t options) {
+  return impl_->Open(path, writable, options);
+}
+
+Status MemoryMapParallelFile::Close() {
+  return impl_->Close();
+}
+
+Status MemoryMapParallelFile::MakeZone(
+    bool writable, int64_t off, size_t size, std::unique_ptr<Zone>* zone) {
+  Status status(Status::SUCCESS);
+  zone->reset(new Zone(impl_, writable, off, size, &status));
+  return status;
+}
+
+Status MemoryMapParallelFile::Read(int64_t off, void* buf, size_t size) {
+  assert(off >= 0 && buf != nullptr);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, false, off, size, &status);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  if (zone.Size() != size) {
+    return Status(Status::INFEASIBLE_ERROR, "excessive size");
+  }
+  std::memcpy(buf, zone.Pointer(), zone.Size());
+  return Status(Status::SUCCESS);
+}
+
+std::string MemoryMapParallelFile::ReadSimple(int64_t off, size_t size) {
+  assert(off >= 0);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, false, off, size, &status);
+  if (status != Status::SUCCESS || zone.Size() != size) {
+    return "";
+  }
+  std::string result(zone.Pointer(), size);
+  return result;
+}
+
+Status MemoryMapParallelFile::Write(int64_t off, const void* buf, size_t size) {
+  assert(off >= 0 && buf != nullptr && size <= MAX_MEMORY_SIZE);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, true, off, size, &status);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  std::memcpy(zone.Pointer(), buf, zone.Size());
+  return Status(Status::SUCCESS);
+}
+
+Status MemoryMapParallelFile::Append(const void* buf, size_t size, int64_t* off) {
+  assert(buf != nullptr && size <= MAX_MEMORY_SIZE);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, true, -1, size, &status);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  std::memcpy(zone.Pointer(), buf, zone.Size());
+  if (off != nullptr) {
+    *off = zone.Offset();
+  }
+  return Status(Status::SUCCESS);
+}
+
+Status MemoryMapParallelFile::Expand(size_t inc_size, int64_t* old_size) {
+  assert(inc_size <= MAX_MEMORY_SIZE);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, true, -1, inc_size, &status);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  if (old_size != nullptr) {
+    *old_size = zone.Offset();
+  }
+  return Status(Status::SUCCESS);
+}
+
+Status MemoryMapParallelFile::Truncate(int64_t size) {
+  assert(size >= 0 && size <= MAX_MEMORY_SIZE);
+  return impl_->Truncate(size);
+}
+
+Status MemoryMapParallelFile::TruncateFakely(int64_t size) {
+  assert(size >= 0 && size <= MAX_MEMORY_SIZE);
+  return impl_->TruncateFakely(size);
+}
+
+Status MemoryMapParallelFile::Synchronize(bool hard, int64_t off, int64_t size) {
+  return impl_->Synchronize(hard, off, size);
+}
+
+Status MemoryMapParallelFile::GetSize(int64_t* size) {
+  assert(size != nullptr);
+  return impl_->GetSize(size);
+}
+
+Status MemoryMapParallelFile::SetAllocationStrategy(int64_t init_size, double inc_factor) {
+  assert(init_size >= 0 && inc_factor >= 0);
+  return impl_->SetAllocationStrategy(init_size, inc_factor);
+}
+
+Status MemoryMapParallelFile::CopyProperties(File* file) {
+  assert(file != nullptr);
+  return impl_->CopyProperties(file);
+}
+
+Status MemoryMapParallelFile::GetPath(std::string* path) {
+  assert(path != nullptr);
+  return impl_->GetPath(path);
+}
+
+Status MemoryMapParallelFile::Rename(const std::string& new_path) {
+  return impl_->Rename(new_path);
+}
+
+Status MemoryMapParallelFile::DisablePathOperations() {
+  return impl_->DisablePathOperations();
+}
+
+bool MemoryMapParallelFile::IsOpen() const {
+  return impl_->IsOpen();
+}
+
+MemoryMapParallelFile::Zone::Zone(
+    MemoryMapParallelFileImpl* file, bool writable, int64_t off, size_t size,
+    Status* status)
+    : file_(nullptr), off_(-1), size_(0) {
   if (file->file_handle_ == nullptr) {
     status->Set(Status::PRECONDITION_ERROR, "not opened file");
     return;
@@ -448,181 +591,26 @@ MemoryMapParallelFileZoneImpl::MemoryMapParallelFileZoneImpl(
   size_ = size;
 }
 
-MemoryMapParallelFileZoneImpl::~MemoryMapParallelFileZoneImpl() {
+MemoryMapParallelFile::Zone::~Zone() {
   if (file_ != nullptr) {
     file_->mutex_.unlock_shared();
   }
 }
 
-int64_t MemoryMapParallelFileZoneImpl::Offset() const {
+int64_t MemoryMapParallelFile::Zone::Offset() const {
   return off_;
 }
 
-char* MemoryMapParallelFileZoneImpl::Pointer() const {
+char* MemoryMapParallelFile::Zone::Pointer() const {
   return file_->map_ + off_;
 }
 
-size_t MemoryMapParallelFileZoneImpl::Size() const {
+size_t MemoryMapParallelFile::Zone::Size() const {
   return size_;
 }
 
-MemoryMapParallelFile::MemoryMapParallelFile() {
-  impl_ = new MemoryMapParallelFileImpl();
-}
-
-MemoryMapParallelFile::~MemoryMapParallelFile() {
-  delete impl_;
-}
-
-Status MemoryMapParallelFile::Open(const std::string& path, bool writable, int32_t options) {
-  return impl_->Open(path, writable, options);
-}
-
-Status MemoryMapParallelFile::Close() {
-  return impl_->Close();
-}
-
-Status MemoryMapParallelFile::MakeZone(
-    bool writable, int64_t off, size_t size, std::unique_ptr<Zone>* zone) {
-  Status status(Status::SUCCESS);
-  zone->reset(new Zone(impl_, writable, off, size, &status));
-  return status;
-}
-
-Status MemoryMapParallelFile::Read(int64_t off, void* buf, size_t size) {
-  assert(off >= 0 && buf != nullptr);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(false, off, size, &zone);
-  if (status != Status::SUCCESS) {
-    return status;
-  }
-  if (zone->Size() != size) {
-    return Status(Status::INFEASIBLE_ERROR, "excessive size");
-  }
-  std::memcpy(buf, zone->Pointer(), zone->Size());
-  return Status(Status::SUCCESS);
-}
-
-std::string MemoryMapParallelFile::ReadSimple(int64_t off, size_t size) {
-  assert(off >= 0);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(false, off, size, &zone);
-  if (status != Status::SUCCESS || zone->Size() != size) {
-    return "";
-  }
-  std::string result(zone->Pointer(), size);
-  return result;
-}
-
-Status MemoryMapParallelFile::Write(int64_t off, const void* buf, size_t size) {
-  assert(off >= 0 && buf != nullptr && size <= MAX_MEMORY_SIZE);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(true, off, size, &zone);
-  if (status != Status::SUCCESS) {
-    return status;
-  }
-  std::memcpy(zone->Pointer(), buf, zone->Size());
-  return Status(Status::SUCCESS);
-}
-
-Status MemoryMapParallelFile::Append(const void* buf, size_t size, int64_t* off) {
-  assert(buf != nullptr && size <= MAX_MEMORY_SIZE);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(true, -1, size, &zone);
-  if (status != Status::SUCCESS) {
-    return status;
-  }
-  std::memcpy(zone->Pointer(), buf, zone->Size());
-  if (off != nullptr) {
-    *off = zone->Offset();
-  }
-  return Status(Status::SUCCESS);
-}
-
-Status MemoryMapParallelFile::Expand(size_t inc_size, int64_t* old_size) {
-  assert(inc_size <= MAX_MEMORY_SIZE);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(true, -1, inc_size, &zone);
-  if (status != Status::SUCCESS) {
-    return status;
-  }
-  if (old_size != nullptr) {
-    *old_size = zone->Offset();
-  }
-  return Status(Status::SUCCESS);
-}
-
-Status MemoryMapParallelFile::Truncate(int64_t size) {
-  assert(size >= 0 && size <= MAX_MEMORY_SIZE);
-  return impl_->Truncate(size);
-}
-
-Status MemoryMapParallelFile::TruncateFakely(int64_t size) {
-  assert(size >= 0 && size <= MAX_MEMORY_SIZE);
-  return impl_->TruncateFakely(size);
-}
-
-Status MemoryMapParallelFile::Synchronize(bool hard, int64_t off, int64_t size) {
-  return impl_->Synchronize(hard, off, size);
-}
-
-Status MemoryMapParallelFile::GetSize(int64_t* size) {
-  assert(size != nullptr);
-  return impl_->GetSize(size);
-}
-
-Status MemoryMapParallelFile::SetAllocationStrategy(int64_t init_size, double inc_factor) {
-  assert(init_size > 0 && inc_factor > 0);
-  return impl_->SetAllocationStrategy(init_size, inc_factor);
-}
-
-Status MemoryMapParallelFile::CopyProperties(File* file) {
-  assert(file != nullptr);
-  return impl_->CopyProperties(file);
-}
-
-Status MemoryMapParallelFile::LockMemory(size_t size) {
-  assert(size <= MAX_MEMORY_SIZE);
-  return Status(Status::SUCCESS);
-}
-
-Status MemoryMapParallelFile::GetPath(std::string* path) {
-  assert(path != nullptr);
-  return impl_->GetPath(path);
-}
-
-Status MemoryMapParallelFile::Rename(const std::string& new_path) {
-  return impl_->Rename(new_path);
-}
-
-Status MemoryMapParallelFile::DisablePathOperations() {
-  return impl_->DisablePathOperations();
-}
-
-MemoryMapParallelFile::Zone::Zone(
-    MemoryMapParallelFileImpl* file_impl, bool writable, int64_t off, size_t size,
-    Status* status) {
-  impl_ = new MemoryMapParallelFileZoneImpl(file_impl, writable, off, size, status);
-}
-
-MemoryMapParallelFile::Zone::~Zone() {
-  delete impl_;
-}
-
-int64_t MemoryMapParallelFile::Zone::Offset() const {
-  return impl_->Offset();
-}
-
-char* MemoryMapParallelFile::Zone::Pointer() const {
-  return impl_->Pointer();
-}
-
-size_t MemoryMapParallelFile::Zone::Size() const {
-  return impl_->Size();
-}
-
 class MemoryMapAtomicFileImpl final {
-  friend class MemoryMapAtomicFileZoneImpl;
+  friend class MemoryMapAtomicFile::Zone;
  public:
   MemoryMapAtomicFileImpl();
   ~MemoryMapAtomicFileImpl();
@@ -637,6 +625,7 @@ class MemoryMapAtomicFileImpl final {
   Status GetPath(std::string* path);
   Status Rename(const std::string& new_path);
   Status DisablePathOperations();
+  bool IsOpen();
 
  private:
   Status AllocateSpace(int64_t min_size);
@@ -653,23 +642,6 @@ class MemoryMapAtomicFileImpl final {
   int64_t alloc_init_size_;
   double alloc_inc_factor_;
   SpinSharedMutex mutex_;
-};
-
-class MemoryMapAtomicFileZoneImpl final {
- public:
-  MemoryMapAtomicFileZoneImpl(
-      MemoryMapAtomicFileImpl* file, bool writable, int64_t off, size_t size, Status* status);
-  ~MemoryMapAtomicFileZoneImpl();
-  void SetLockedMutex(SpinSharedMutex* mutex);
-  int64_t Offset() const;
-  char* Pointer() const;
-  size_t Size() const;
-
- private:
-  MemoryMapAtomicFileImpl* file_;
-  int64_t off_;
-  size_t size_;
-  bool writable_;
 };
 
 MemoryMapAtomicFileImpl::MemoryMapAtomicFileImpl() :
@@ -751,7 +723,8 @@ Status MemoryMapAtomicFileImpl::Open(
   DWORD mprot = PAGE_READONLY;
   DWORD vmode = FILE_MAP_READ;
   if (writable) {
-    map_size = std::max(map_size, alloc_init_size_);
+    map_size = std::max<int64_t>(1, std::max(map_size, alloc_init_size_));
+    map_size = AlignNumber(map_size, PAGE_SIZE);
     mprot = PAGE_READWRITE;
     vmode = FILE_MAP_WRITE;
   }
@@ -799,6 +772,14 @@ Status MemoryMapAtomicFileImpl::Close() {
 
   // Unmaps the memory.
   if (map_ != DUMMY_MAP) {
+    if (writable_ && (open_options_ & File::OPEN_SYNC_HARD)) {
+      if (!FlushViewOfFile(map_, map_size_)) {
+        status |= GetSysErrorStatus("MapViewOfFile", GetLastError());
+      }
+      if (!FlushFileBuffers(file_handle_)) {
+        status |= GetSysErrorStatus("FlushFileBuffers", GetLastError());
+      }
+    }
     if (!UnmapViewOfFile(map_)) {
       status |= GetSysErrorStatus("UnmapViewOfFile", GetLastError());
     }
@@ -874,6 +855,9 @@ Status MemoryMapAtomicFileImpl::TruncateFakely(int64_t size) {
   if (file_handle_ == nullptr) {
     return Status(Status::PRECONDITION_ERROR, "not opened file");
   }
+  if (size > map_size_) {
+    return Status(Status::INFEASIBLE_ERROR, "unable to increase the file size");
+  }
   file_size_ = size;
   return Status(Status::SUCCESS);
 }
@@ -886,9 +870,19 @@ Status MemoryMapAtomicFileImpl::Synchronize(bool hard, int64_t off, int64_t size
   if (!writable_) {
     return Status(Status::PRECONDITION_ERROR, "not writable file");
   }
-  Status status(Status::SUCCESS);
-  map_size_ = file_size_;
-  status |= TruncateFileInternally(file_handle_, map_size_);
+  if (file_size_ != map_size_) {
+    const int64_t new_map_size = std::max<int64_t>(1, file_size_);
+    const Status status = RemapMemory(file_handle_, new_map_size, &map_handle_, &map_);
+    if (status != Status::SUCCESS) {
+      map_handle_ = nullptr;
+      map_ = nullptr;
+      CloseHandle(file_handle_);
+      file_handle_ = nullptr;
+      return status;
+    }
+    map_size_ = new_map_size;
+  }
+  Status status = TruncateFileInternally(file_handle_, file_size_);
   if (hard) {
     if (!FlushViewOfFile(map_, map_size_)) {
       status |= GetSysErrorStatus("MapViewOfFile", GetLastError());
@@ -960,6 +954,11 @@ Status MemoryMapAtomicFileImpl::DisablePathOperations() {
   return Status(Status::SUCCESS);
 }
 
+bool MemoryMapAtomicFileImpl::IsOpen() {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  return file_handle_ != nullptr;
+}
+
 Status MemoryMapAtomicFileImpl::AllocateSpace(int64_t min_size) {
   if (min_size <= map_size_) {
     return Status(Status::SUCCESS);
@@ -983,7 +982,139 @@ Status MemoryMapAtomicFileImpl::AllocateSpace(int64_t min_size) {
   return Status(Status::SUCCESS);
 }
 
-MemoryMapAtomicFileZoneImpl::MemoryMapAtomicFileZoneImpl(
+MemoryMapAtomicFile::MemoryMapAtomicFile() {
+  impl_ = new MemoryMapAtomicFileImpl();
+}
+
+MemoryMapAtomicFile::~MemoryMapAtomicFile() {
+  delete impl_;
+}
+
+Status MemoryMapAtomicFile::Open(const std::string& path, bool writable, int32_t options) {
+  return impl_->Open(path, writable, options);
+}
+
+Status MemoryMapAtomicFile::Close() {
+  return impl_->Close();
+}
+
+Status MemoryMapAtomicFile::MakeZone(
+    bool writable, int64_t off, size_t size, std::unique_ptr<Zone>* zone) {
+  Status status(Status::SUCCESS);
+  zone->reset(new Zone(impl_, writable, off, size, &status));
+  return status;
+}
+
+Status MemoryMapAtomicFile::Read(int64_t off, void* buf, size_t size) {
+  assert(off >= 0 && buf != nullptr);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, false, off, size, &status);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  if (zone.Size() != size) {
+    return Status(Status::INFEASIBLE_ERROR, "excessive size");
+  }
+  std::memcpy(buf, zone.Pointer(), zone.Size());
+  return Status(Status::SUCCESS);
+}
+
+std::string MemoryMapAtomicFile::ReadSimple(int64_t off, size_t size) {
+  assert(off >= 0);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, false, off, size, &status);
+  if (status != Status::SUCCESS || zone.Size() != size) {
+    return "";
+  }
+  std::string result(zone.Pointer(), size);
+  return result;
+}
+
+Status MemoryMapAtomicFile::Write(int64_t off, const void* buf, size_t size) {
+  assert(off >= 0 && buf != nullptr && size <= MAX_MEMORY_SIZE);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, true, off, size, &status);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  std::memcpy(zone.Pointer(), buf, zone.Size());
+  return Status(Status::SUCCESS);
+}
+
+Status MemoryMapAtomicFile::Append(const void* buf, size_t size, int64_t* off) {
+  assert(buf != nullptr && size <= MAX_MEMORY_SIZE);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, true, -1, size, &status);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  std::memcpy(zone.Pointer(), buf, zone.Size());
+  if (off != nullptr) {
+    *off = zone.Offset();
+  }
+  return Status(Status::SUCCESS);
+}
+
+Status MemoryMapAtomicFile::Expand(size_t inc_size, int64_t* old_size) {
+  assert(inc_size <= MAX_MEMORY_SIZE);
+  Status status(Status::SUCCESS);
+  Zone zone(impl_, true, -1, inc_size, &status);
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  if (old_size != nullptr) {
+    *old_size = zone.Offset();
+  }
+  return Status(Status::SUCCESS);
+}
+
+Status MemoryMapAtomicFile::Truncate(int64_t size) {
+  assert(size >= 0 && size <= MAX_MEMORY_SIZE);
+  return impl_->Truncate(size);
+}
+
+Status MemoryMapAtomicFile::TruncateFakely(int64_t size) {
+  assert(size >= 0 && size <= MAX_MEMORY_SIZE);
+  return impl_->TruncateFakely(size);
+}
+
+Status MemoryMapAtomicFile::Synchronize(bool hard, int64_t off, int64_t size) {
+  return impl_->Synchronize(hard, off, size);
+}
+
+Status MemoryMapAtomicFile::GetSize(int64_t* size) {
+  assert(size != nullptr);
+  return impl_->GetSize(size);
+}
+
+Status MemoryMapAtomicFile::SetAllocationStrategy(int64_t init_size, double inc_factor) {
+  assert(init_size >= 0 && inc_factor >= 0);
+  return impl_->SetAllocationStrategy(init_size, inc_factor);
+}
+
+Status MemoryMapAtomicFile::CopyProperties(File* file) {
+  assert(file != nullptr);
+  return impl_->CopyProperties(file);
+}
+
+Status MemoryMapAtomicFile::GetPath(std::string* path) {
+  assert(path != nullptr);
+  return impl_->GetPath(path);
+}
+
+Status MemoryMapAtomicFile::Rename(const std::string& new_path) {
+  return impl_->Rename(new_path);
+}
+
+Status MemoryMapAtomicFile::DisablePathOperations() {
+  return impl_->DisablePathOperations();
+}
+
+bool MemoryMapAtomicFile::IsOpen() const {
+  return impl_->IsOpen();
+}
+
+MemoryMapAtomicFile::Zone::Zone(
     MemoryMapAtomicFileImpl* file, bool writable, int64_t off, size_t size, Status* status)
     : file_(file), off_(-1), size_(0), writable_(writable) {
   if (writable) {
@@ -1025,7 +1156,7 @@ MemoryMapAtomicFileZoneImpl::MemoryMapAtomicFileZoneImpl(
   size_ = size;
 }
 
-MemoryMapAtomicFileZoneImpl::~MemoryMapAtomicFileZoneImpl() {
+MemoryMapAtomicFile::Zone::~Zone() {
   if (writable_) {
     file_->mutex_.unlock();
   } else {
@@ -1033,170 +1164,16 @@ MemoryMapAtomicFileZoneImpl::~MemoryMapAtomicFileZoneImpl() {
   }
 }
 
-int64_t MemoryMapAtomicFileZoneImpl::Offset() const {
+int64_t MemoryMapAtomicFile::Zone::Offset() const {
   return off_;
 }
 
-char* MemoryMapAtomicFileZoneImpl::Pointer() const {
+char* MemoryMapAtomicFile::Zone::Pointer() const {
   return file_->map_ + off_;
 }
 
-size_t MemoryMapAtomicFileZoneImpl::Size() const {
-  return size_;
-}
-
-MemoryMapAtomicFile::MemoryMapAtomicFile() {
-  impl_ = new MemoryMapAtomicFileImpl();
-}
-
-MemoryMapAtomicFile::~MemoryMapAtomicFile() {
-  delete impl_;
-}
-
-Status MemoryMapAtomicFile::Open(const std::string& path, bool writable, int32_t options) {
-  return impl_->Open(path, writable, options);
-}
-
-Status MemoryMapAtomicFile::Close() {
-  return impl_->Close();
-}
-
-Status MemoryMapAtomicFile::MakeZone(
-    bool writable, int64_t off, size_t size, std::unique_ptr<Zone>* zone) {
-  Status status(Status::SUCCESS);
-  zone->reset(new Zone(impl_, writable, off, size, &status));
-  return status;
-}
-
-Status MemoryMapAtomicFile::Read(int64_t off, void* buf, size_t size) {
-  assert(off >= 0 && buf != nullptr);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(false, off, size, &zone);
-  if (status != Status::SUCCESS) {
-    return status;
-  }
-  if (zone->Size() != size) {
-    return Status(Status::INFEASIBLE_ERROR, "excessive size");
-  }
-  std::memcpy(buf, zone->Pointer(), zone->Size());
-  return Status(Status::SUCCESS);
-}
-
-std::string MemoryMapAtomicFile::ReadSimple(int64_t off, size_t size) {
-  assert(off >= 0);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(false, off, size, &zone);
-  if (status != Status::SUCCESS || zone->Size() != size) {
-    return "";
-  }
-  std::string result(zone->Pointer(), size);
-  return result;
-}
-
-Status MemoryMapAtomicFile::Write(int64_t off, const void* buf, size_t size) {
-  assert(off >= 0 && buf != nullptr && size <= MAX_MEMORY_SIZE);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(true, off, size, &zone);
-  if (status != Status::SUCCESS) {
-    return status;
-  }
-  std::memcpy(zone->Pointer(), buf, zone->Size());
-  return Status(Status::SUCCESS);
-}
-
-Status MemoryMapAtomicFile::Append(const void* buf, size_t size, int64_t* off) {
-  assert(buf != nullptr && size <= MAX_MEMORY_SIZE);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(true, -1, size, &zone);
-  if (status != Status::SUCCESS) {
-    return status;
-  }
-  std::memcpy(zone->Pointer(), buf, zone->Size());
-  if (off != nullptr) {
-    *off = zone->Offset();
-  }
-  return Status(Status::SUCCESS);
-}
-
-Status MemoryMapAtomicFile::Expand(size_t inc_size, int64_t* old_size) {
-  assert(inc_size <= MAX_MEMORY_SIZE);
-  std::unique_ptr<Zone> zone;
-  Status status = MakeZone(true, -1, inc_size, &zone);
-  if (status != Status::SUCCESS) {
-    return status;
-  }
-  if (old_size != nullptr) {
-    *old_size = zone->Offset();
-  }
-  return Status(Status::SUCCESS);
-}
-
-Status MemoryMapAtomicFile::Truncate(int64_t size) {
-  assert(size >= 0 && size <= MAX_MEMORY_SIZE);
-  return impl_->Truncate(size);
-}
-
-Status MemoryMapAtomicFile::TruncateFakely(int64_t size) {
-  assert(size >= 0 && size <= MAX_MEMORY_SIZE);
-  return impl_->TruncateFakely(size);
-}
-
-Status MemoryMapAtomicFile::Synchronize(bool hard, int64_t off, int64_t size) {
-  return impl_->Synchronize(hard, off, size);
-}
-
-Status MemoryMapAtomicFile::GetSize(int64_t* size) {
-  assert(size != nullptr);
-  return impl_->GetSize(size);
-}
-
-Status MemoryMapAtomicFile::SetAllocationStrategy(int64_t init_size, double inc_factor) {
-  assert(init_size > 0 && inc_factor > 0);
-  return impl_->SetAllocationStrategy(init_size, inc_factor);
-}
-
-Status MemoryMapAtomicFile::CopyProperties(File* file) {
-  assert(file != nullptr);
-  return impl_->CopyProperties(file);
-}
-
-Status MemoryMapAtomicFile::LockMemory(size_t size) {
-  assert(size <= MAX_MEMORY_SIZE);
-  return Status(Status::SUCCESS);
-}
-
-Status MemoryMapAtomicFile::GetPath(std::string* path) {
-  assert(path != nullptr);
-  return impl_->GetPath(path);
-}
-
-Status MemoryMapAtomicFile::Rename(const std::string& new_path) {
-  return impl_->Rename(new_path);
-}
-
-Status MemoryMapAtomicFile::DisablePathOperations() {
-  return impl_->DisablePathOperations();
-}
-
-MemoryMapAtomicFile::Zone::Zone(
-    MemoryMapAtomicFileImpl* file_impl, bool writable, int64_t off, size_t size, Status* status) {
-  impl_ = new MemoryMapAtomicFileZoneImpl(file_impl, writable, off, size, status);
-}
-
-MemoryMapAtomicFile::Zone::~Zone() {
-  delete impl_;
-}
-
-int64_t MemoryMapAtomicFile::Zone::Offset() const {
-  return impl_->Offset();
-}
-
-char* MemoryMapAtomicFile::Zone::Pointer() const {
-  return impl_->Pointer();
-}
-
 size_t MemoryMapAtomicFile::Zone::Size() const {
-  return impl_->Size();
+  return size_;
 }
 
 }  // namespace tkrzw

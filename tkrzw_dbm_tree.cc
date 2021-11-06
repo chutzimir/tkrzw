@@ -30,29 +30,29 @@
 
 namespace tkrzw {
 
-constexpr char META_MAGIC_DATA[] = "TDB";
-constexpr int32_t META_OFFSET_NUM_RECORDS = 4;
-constexpr int32_t META_OFFSET_EFF_DATA_SIZE = 10;
-constexpr int32_t META_OFFSET_ROOT_ID = 16;
-constexpr int32_t META_OFFSET_FIRST_ID = 22;
-constexpr int32_t META_OFFSET_LAST_ID = 28;
-constexpr int32_t META_OFFSET_NUM_LEAF_NODES = 34;
-constexpr int32_t META_OFFSET_NUM_INNER_NODES = 40;
-constexpr int32_t META_OFFSET_MAX_PAGE_SIZE = 46;
-constexpr int32_t META_OFFSET_MAX_BRANCHES = 49;
-constexpr int32_t META_OFFSET_TREE_LEVEL = 52;
-constexpr int32_t META_OFFSET_KEY_COMPARATOR = 53;
-constexpr int32_t META_OFFSET_OPAQUE = 54;
-constexpr int32_t NUM_PAGE_SLOTS = 32;
-constexpr double INNER_PAGE_CACHE_RATIO = 0.25;
-constexpr double HOT_CACHE_RATIO = 0.35;
-constexpr int32_t PAGE_ID_WIDTH = 6;
-constexpr int32_t ADJUST_CACHES_INV_FREQ = 4;
-constexpr int64_t LEAF_NODE_ID_BASE = 1LL;
-constexpr int64_t INNER_NODE_ID_BASE = (1LL << (8 * PAGE_ID_WIDTH - 2)) * 3;
-constexpr int32_t WRITE_BUFFER_SIZE = 16384;
-constexpr int32_t TREE_LEVEL_MAX = 32;
-constexpr int32_t ITER_BUFFER_SIZE = 128;
+static constexpr char META_MAGIC_DATA[] = "TDB";
+static constexpr int32_t META_OFFSET_NUM_RECORDS = 4;
+static constexpr int32_t META_OFFSET_EFF_DATA_SIZE = 10;
+static constexpr int32_t META_OFFSET_ROOT_ID = 16;
+static constexpr int32_t META_OFFSET_FIRST_ID = 22;
+static constexpr int32_t META_OFFSET_LAST_ID = 28;
+static constexpr int32_t META_OFFSET_NUM_LEAF_NODES = 34;
+static constexpr int32_t META_OFFSET_NUM_INNER_NODES = 40;
+static constexpr int32_t META_OFFSET_MAX_PAGE_SIZE = 46;
+static constexpr int32_t META_OFFSET_MAX_BRANCHES = 49;
+static constexpr int32_t META_OFFSET_TREE_LEVEL = 52;
+static constexpr int32_t META_OFFSET_KEY_COMPARATOR = 53;
+static constexpr int32_t META_OFFSET_OPAQUE = 54;
+static constexpr int32_t NUM_PAGE_SLOTS = 64;
+static constexpr double INNER_PAGE_CACHE_RATIO = 0.25;
+static constexpr double HOT_CACHE_RATIO = 0.35;
+static constexpr int32_t PAGE_ID_WIDTH = 6;
+static constexpr int32_t ADJUST_CACHES_INV_FREQ = 4;
+static constexpr int64_t LEAF_NODE_ID_BASE = 1LL;
+static constexpr int64_t INNER_NODE_ID_BASE = (1LL << (8 * PAGE_ID_WIDTH - 2)) * 3;
+static constexpr int32_t WRITE_BUFFER_SIZE = 16384;
+static constexpr int32_t TREE_LEVEL_MAX = 32;
+static constexpr int32_t ITER_BUFFER_SIZE = 128;
 
 class TreeDBMImpl;
 
@@ -115,12 +115,15 @@ class TreeDBMImpl final {
   Status ProcessMulti(
       const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
       bool writable);
+  Status ProcessFirst(DBM::RecordProcessor* proc, bool writable);
   Status ProcessEach(DBM::RecordProcessor* proc, bool writable);
   Status Count(int64_t* count);
   Status GetFileSize(int64_t* size);
   Status GetFilePath(std::string* path);
+  Status GetTimestamp(double* timestamp);
   Status Clear();
-  Status Rebuild(const TreeDBM::TuningParameters& tuning_params);
+  Status Rebuild(
+      const TreeDBM::TuningParameters& tuning_params, bool skip_broken_records, bool sync_hard);
   Status ShouldBeRebuilt(bool* tobe);
   Status Synchronize(bool hard, DBM::FileProcessor* proc);
   std::vector<std::pair<std::string, std::string>> Inspect();
@@ -129,14 +132,16 @@ class TreeDBMImpl final {
   bool IsHealthy();
   bool IsAutoRestored();
   std::unique_ptr<DBM> MakeDBM();
-  const File* GetInternalFile();
+  DBM::UpdateLogger* GetUpdateLogger();
+  void SetUpdateLogger(DBM::UpdateLogger* update_logger);
+  File* GetInternalFile();
   int64_t GetEffectiveDataSize();
-  double GetModificationTime();
   int32_t GetDatabaseType();
   Status SetDatabaseType(uint32_t db_type);
   std::string GetOpaqueMetadata();
   Status SetOpaqueMetadata(const std::string& opaque);
   KeyComparator GetKeyComparator();
+  Status ValidateHashBuckets();
   Status ValidateRecords(int64_t record_base, int64_t end_offset);
 
  private:
@@ -146,12 +151,14 @@ class TreeDBMImpl final {
   Status LoadLeafNode(int64_t id, bool promotion, std::shared_ptr<TreeLeafNode>* node);
   Status SaveLeafNode(TreeLeafNode* node);
   Status RemoveLeafNode(TreeLeafNode* node);
-  Status FlushLeafCache(bool empty);
+  Status FlushLeafCacheAll(bool empty);
+  Status FlushLeafCacheOne(bool empty, int32_t slot_index);
   void DiscardLeafCache();
   Status LoadInnerNode(int64_t id, bool promotion, std::shared_ptr<TreeInnerNode>* node);
   Status SaveInnerNode(TreeInnerNode* node);
   Status RemoveInnerNode(TreeInnerNode* node);
-  Status FlushInnerCache(bool empty);
+  Status FlushInnerCacheAll(bool empty);
+  Status FlushInnerCacheOne(bool empty, int32_t slot_index);
   void DiscardInnerCache();
   Status SearchTree(std::string_view key, std::shared_ptr<TreeLeafNode>* leaf_node);
   Status TraceTree(std::string_view key, int64_t leaf_node_id, int64_t* hist, int32_t* hist_size);
@@ -188,12 +195,14 @@ class TreeDBMImpl final {
   KeyComparator key_comparator_;
   TreeRecordComparator record_comp_;
   TreeLinkComparator link_comp_;
+  DBM::UpdateLogger* update_logger_;
   std::string mini_opaque_;
   AtomicSet<std::pair<int64_t, std::string>> reorg_ids_;
   IteratorList iterators_;
   std::unique_ptr<HashDBM> hash_dbm_;
   std::atomic_uint32_t proc_clock_;
   SpinSharedMutex mutex_;
+  SpinMutex rebuild_mutex_;
 };
 
 class TreeDBMIteratorImpl final {
@@ -363,9 +372,9 @@ TreeDBMImpl::TreeDBMImpl(std::unique_ptr<File> file)
       max_branches_(TreeDBM::DEFAULT_MAX_BRANCHES),
       max_cached_pages_(TreeDBM::DEFAULT_MAX_CACHED_PAGES),
       key_comparator_(nullptr), record_comp_(nullptr), link_comp_(nullptr),
-      mini_opaque_(), reorg_ids_(),
+      update_logger_(nullptr), mini_opaque_(), reorg_ids_(),
       hash_dbm_(new HashDBM(std::move(file))), proc_clock_(0),
-      mutex_() {}
+      mutex_(), rebuild_mutex_() {}
 
 TreeDBMImpl::~TreeDBMImpl() {
   if (open_) {
@@ -456,7 +465,7 @@ Status TreeDBMImpl::Open(const std::string& path, bool writable,
     first_id_ = leaf_node->id;
     last_id_ = leaf_node->id;
     tree_level_ = 1;
-    status = FlushLeafCache(false);
+    status = FlushLeafCacheAll(false);
     if (status != Status::SUCCESS) {
       hash_dbm_->Close();
       return status;
@@ -503,8 +512,8 @@ Status TreeDBMImpl::Close() {
   if (!reorg_ids_.IsEmpty()) {
     status |= ReorganizeTree();
   }
-  status |= FlushLeafCache(true);
-  status |= FlushInnerCache(true);
+  status |= FlushLeafCacheAll(true);
+  status |= FlushInnerCacheAll(true);
   if (writable_) {
     status |= SaveMetadata();
   }
@@ -625,6 +634,57 @@ Status TreeDBMImpl::ProcessMulti(
   return AdjustCaches();
 }
 
+Status TreeDBMImpl::ProcessFirst(DBM::RecordProcessor* proc, bool writable) {
+  if (writable && !reorg_ids_.IsEmpty()) {
+    std::lock_guard<SpinSharedMutex> lock(mutex_);
+    const Status status = ReorganizeTree();
+    if (status != Status::SUCCESS) {
+      return status;
+    }
+  }
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  if (writable) {
+    if (!writable_) {
+      return Status(Status::PRECONDITION_ERROR, "not writable database");
+    }
+    if (!healthy_) {
+      return Status(Status::PRECONDITION_ERROR, "not healthy database");
+    }
+  }
+  int64_t leaf_id = first_id_;
+  while (leaf_id > 0) {
+    std::shared_ptr<TreeLeafNode> node;
+    Status status = LoadLeafNode(leaf_id, false, &node);
+    if (status != Status::SUCCESS) {
+      return status;
+    }
+    if (writable) {
+      std::lock_guard<SpinSharedMutex> leaf_lock(node->mutex);
+      if (!node->records.empty()) {
+        const std::string key(node->records.front()->GetKey());
+        ProcessImpl(node.get(), key, proc, true);
+        return Status(Status::SUCCESS);
+      }
+    } else {
+      std::shared_lock<SpinSharedMutex> leaf_lock(node->mutex);
+      if (!node->records.empty()) {
+        const std::string key(node->records.front()->GetKey());
+        ProcessImpl(node.get(), key, proc, false);
+        return Status(Status::SUCCESS);
+      }
+    }
+    leaf_id = node->next_id;
+    status = AdjustCaches();
+    if (status != Status::SUCCESS) {
+      return status;
+    }
+  }
+  return Status(Status::NOT_FOUND_ERROR);
+}
+
 Status TreeDBMImpl::ProcessEach(DBM::RecordProcessor* proc, bool writable) {
   if (writable && !reorg_ids_.IsEmpty()) {
     std::lock_guard<SpinSharedMutex> lock(mutex_);
@@ -705,6 +765,14 @@ Status TreeDBMImpl::GetFilePath(std::string* path) {
   return Status(Status::SUCCESS);
 }
 
+Status TreeDBMImpl::GetTimestamp(double* timestamp) {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  return hash_dbm_->GetTimestamp(timestamp);
+}
+
 Status TreeDBMImpl::Clear() {
   std::lock_guard<SpinSharedMutex> lock(mutex_);
   if (!open_) {
@@ -712,6 +780,12 @@ Status TreeDBMImpl::Clear() {
   }
   if (!writable_) {
     return Status(Status::PRECONDITION_ERROR, "not writable database");
+  }
+  if (update_logger_ != nullptr) {
+    const Status status = update_logger_->WriteClear();
+    if (status != Status::SUCCESS) {
+      return status;
+    }
   }
   for (auto* iterator : iterators_) {
     iterator->ClearPosition();
@@ -737,7 +811,8 @@ Status TreeDBMImpl::Clear() {
   return status;
 }
 
-Status TreeDBMImpl::Rebuild(const TreeDBM::TuningParameters& tuning_params) {
+Status TreeDBMImpl::Rebuild(
+    const TreeDBM::TuningParameters& tuning_params, bool skip_broken_records, bool sync_hard) {
   if (!reorg_ids_.IsEmpty()) {
     std::lock_guard<SpinSharedMutex> lock(mutex_);
     const Status status = ReorganizeTree();
@@ -745,20 +820,45 @@ Status TreeDBMImpl::Rebuild(const TreeDBM::TuningParameters& tuning_params) {
       return status;
     }
   }
-  std::shared_lock<SpinSharedMutex> lock(mutex_);
-  if (!open_) {
-    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  for (int32_t slot_index = NUM_PAGE_SLOTS - 1; slot_index >= 0; slot_index--) {
+    std::lock_guard<SpinSharedMutex> lock(mutex_);
+    if (!open_) {
+      return Status(Status::PRECONDITION_ERROR, "not opened database");
+    }
+    if (!writable_) {
+      return Status(Status::PRECONDITION_ERROR, "not writable database");
+    }
+    if (!healthy_) {
+      return Status(Status::PRECONDITION_ERROR, "not healthy database");
+    }
+    const Status status = FlushLeafCacheOne(false, slot_index);
+    if (status != Status::SUCCESS) {
+      return status;
+    }
   }
-  if (!writable_) {
-    return Status(Status::PRECONDITION_ERROR, "not writable database");
-  }
-  if (!healthy_) {
-    return Status(Status::PRECONDITION_ERROR, "not healthy database");
+  for (int32_t slot_index = NUM_PAGE_SLOTS - 1; slot_index >= 0; slot_index--) {
+    std::lock_guard<SpinSharedMutex> lock(mutex_);
+    const Status status = FlushInnerCacheOne(false, slot_index);
+    if (status != Status::SUCCESS) {
+      return status;
+    }
   }
   Status status(Status::SUCCESS);
-  status |= FlushLeafCache(false);
-  status |= FlushInnerCache(false);
-  status |= SaveMetadata();
+  {
+    std::lock_guard<SpinSharedMutex> lock(mutex_);
+    if (rebuild_mutex_.try_lock()) {
+      rebuild_mutex_.unlock();
+    } else {
+      return Status(Status::SUCCESS);
+    }
+    status |= FlushLeafCacheAll(false);
+    status |= FlushInnerCacheAll(false);
+    status |= SaveMetadata();
+  }
+  if (status != Status::SUCCESS) {
+    return status;
+  }
+  std::lock_guard<SpinMutex> rebulid_lock(rebuild_mutex_);
   const HashDBM::TuningParameters hash_params = tuning_params;
   if (tuning_params.max_page_size > 0) {
     max_page_size_ = tuning_params.max_page_size;
@@ -769,7 +869,7 @@ Status TreeDBMImpl::Rebuild(const TreeDBM::TuningParameters& tuning_params) {
   if (tuning_params.max_cached_pages > 0) {
     max_cached_pages_ = tuning_params.max_cached_pages;
   }
-  status |= hash_dbm_->RebuildAdvanced(hash_params);
+  status = hash_dbm_->RebuildAdvanced(hash_params, skip_broken_records, sync_hard);
   return status;
 }
 
@@ -782,22 +882,39 @@ Status TreeDBMImpl::ShouldBeRebuilt(bool* tobe) {
 }
 
 Status TreeDBMImpl::Synchronize(bool hard, DBM::FileProcessor* proc) {
+  for (int32_t slot_index = NUM_PAGE_SLOTS - 1; slot_index >= 0; slot_index--) {
+    std::lock_guard<SpinSharedMutex> lock(mutex_);
+    if (!open_) {
+      return Status(Status::PRECONDITION_ERROR, "not opened database");
+    }
+    if (!writable_) {
+      return Status(Status::PRECONDITION_ERROR, "not writable database");
+    }
+    if (!healthy_) {
+      return Status(Status::PRECONDITION_ERROR, "not healthy database");
+    }
+    const Status status = FlushLeafCacheOne(false, slot_index);
+    if (status != Status::SUCCESS) {
+      return status;
+    }
+  }
+  for (int32_t slot_index = NUM_PAGE_SLOTS - 1; slot_index >= 0; slot_index--) {
+    std::lock_guard<SpinSharedMutex> lock(mutex_);
+    const Status status = FlushInnerCacheOne(false, slot_index);
+    if (status != Status::SUCCESS) {
+      return status;
+    }
+  }
   std::lock_guard<SpinSharedMutex> lock(mutex_);
-  if (!open_) {
-    return Status(Status::PRECONDITION_ERROR, "not opened database");
-  }
-  if (!writable_) {
-    return Status(Status::PRECONDITION_ERROR, "not writable database");
-  }
-  if (!healthy_) {
-    return Status(Status::PRECONDITION_ERROR, "not healthy database");
-  }
   Status status(Status::SUCCESS);
+  if (update_logger_ != nullptr) {
+    status |= update_logger_->Synchronize(hard);
+  }
   if (!reorg_ids_.IsEmpty()) {
     status |= ReorganizeTree();
   }
-  status |= FlushLeafCache(false);
-  status |= FlushInnerCache(false);
+  status |= FlushLeafCacheAll(false);
+  status |= FlushInnerCacheAll(false);
   status |= SaveMetadata();
   status |= hash_dbm_->Synchronize(hard, proc);
   return status;
@@ -895,7 +1012,17 @@ std::unique_ptr<DBM> TreeDBMImpl::MakeDBM() {
   return std::make_unique<TreeDBM>(hash_dbm_->GetInternalFile()->MakeFile());
 }
 
-const File* TreeDBMImpl::GetInternalFile() {
+DBM::UpdateLogger* TreeDBMImpl::GetUpdateLogger() {
+  std::shared_lock<SpinSharedMutex> lock(mutex_);
+  return update_logger_;
+}
+
+void TreeDBMImpl::SetUpdateLogger(DBM::UpdateLogger* update_logger) {
+  std::lock_guard<SpinSharedMutex> lock(mutex_);
+  update_logger_ = update_logger;
+}
+
+File* TreeDBMImpl::GetInternalFile() {
   return hash_dbm_->GetInternalFile();
 }
 
@@ -905,14 +1032,6 @@ int64_t TreeDBMImpl::GetEffectiveDataSize() {
     return -1;
   }
   return eff_data_size_.load();
-}
-
-double TreeDBMImpl::GetModificationTime() {
-  std::shared_lock<SpinSharedMutex> lock(mutex_);
-  if (!open_) {
-    return -1;
-  }
-  return hash_dbm_->GetModificationTime();
 }
 
 int32_t TreeDBMImpl::GetDatabaseType() {
@@ -960,6 +1079,14 @@ KeyComparator TreeDBMImpl::GetKeyComparator() {
     return nullptr;
   }
   return key_comparator_;
+}
+
+Status TreeDBMImpl::ValidateHashBuckets() {
+  std::lock_guard<SpinSharedMutex> lock(mutex_);
+  if (!open_) {
+    return Status(Status::PRECONDITION_ERROR, "not opened database");
+  }
+  return hash_dbm_->ValidateHashBuckets();
 }
 
 Status TreeDBMImpl::ValidateRecords(int64_t record_base, int64_t end_offset) {
@@ -1203,33 +1330,39 @@ Status TreeDBMImpl::RemoveLeafNode(TreeLeafNode* node) {
   return status;
 }
 
-Status TreeDBMImpl::FlushLeafCache(bool empty) {
+Status TreeDBMImpl::FlushLeafCacheAll(bool empty) {
   Status status(Status::SUCCESS);
   for (int32_t slot_index = NUM_PAGE_SLOTS - 1; slot_index >= 0; slot_index--) {
-    LeafSlot* slot = leaf_slots_ + slot_index;
-    std::lock_guard<SpinMutex> lock(slot->mutex);
-    std::vector<std::shared_ptr<TreeLeafNode>> deferred;
-    std::shared_ptr<TreeLeafNode> node;
-    while ((node = slot->cache->RemoveLRU()) != nullptr) {
-      if (node.use_count() > 1) {
-        if (empty) {
-          status |= SaveLeafNode(node.get());
-          status |= Status(Status::UNKNOWN_ERROR, "unexpected reference");
-        } else {
-          deferred.emplace_back(node);
-        }
-      } else {
+    status |= FlushLeafCacheOne(empty, slot_index);
+  }
+  return status;
+}
+
+Status TreeDBMImpl::FlushLeafCacheOne(bool empty, int32_t slot_index) {
+  Status status(Status::SUCCESS);
+  LeafSlot* slot = leaf_slots_ + slot_index;
+  std::lock_guard<SpinMutex> lock(slot->mutex);
+  std::vector<std::shared_ptr<TreeLeafNode>> deferred;
+  std::shared_ptr<TreeLeafNode> node;
+  while ((node = slot->cache->RemoveLRU()) != nullptr) {
+    if (node.use_count() > 1) {
+      if (empty) {
         status |= SaveLeafNode(node.get());
+        status |= Status(Status::UNKNOWN_ERROR, "unexpected reference");
+      } else {
+        deferred.emplace_back(node);
       }
-    }
-    while (!deferred.empty()) {
-      auto node = deferred.back();
-      deferred.pop_back();
-      std::this_thread::yield();
+    } else {
       status |= SaveLeafNode(node.get());
-      if (node.use_count() > 1) {
-        slot->cache->GiveBack(node->id, std::move(node));
-      }
+    }
+  }
+  while (!deferred.empty()) {
+    auto node = deferred.back();
+    deferred.pop_back();
+    std::this_thread::yield();
+    status |= SaveLeafNode(node.get());
+    if (node.use_count() > 1) {
+      slot->cache->GiveBack(node->id, std::move(node));
     }
   }
   return status;
@@ -1339,33 +1472,39 @@ Status TreeDBMImpl::RemoveInnerNode(TreeInnerNode* node) {
   return status;
 }
 
-Status TreeDBMImpl::FlushInnerCache(bool empty) {
+Status TreeDBMImpl::FlushInnerCacheAll(bool empty) {
   Status status(Status::SUCCESS);
   for (int32_t slot_index = NUM_PAGE_SLOTS - 1; slot_index >= 0; slot_index--) {
-    InnerSlot* slot = inner_slots_ + slot_index;
-    std::lock_guard<SpinMutex> lock(slot->mutex);
-    std::vector<std::shared_ptr<TreeInnerNode>> deferred;
-    std::shared_ptr<TreeInnerNode> node;
-    while ((node = slot->cache->RemoveLRU()) != nullptr) {
-      if (node.use_count() > 1) {
-        if (empty) {
-          status |= SaveInnerNode(node.get());
-          status |= Status(Status::UNKNOWN_ERROR, "unexpected reference");
-        } else {
-          deferred.emplace_back(node);
-        }
-      } else {
+    status |= FlushInnerCacheOne(empty, slot_index);
+  }
+  return status;
+}
+
+Status TreeDBMImpl::FlushInnerCacheOne(bool empty, int32_t slot_index) {
+  Status status(Status::SUCCESS);
+  InnerSlot* slot = inner_slots_ + slot_index;
+  std::lock_guard<SpinMutex> lock(slot->mutex);
+  std::vector<std::shared_ptr<TreeInnerNode>> deferred;
+  std::shared_ptr<TreeInnerNode> node;
+  while ((node = slot->cache->RemoveLRU()) != nullptr) {
+    if (node.use_count() > 1) {
+      if (empty) {
         status |= SaveInnerNode(node.get());
+        status |= Status(Status::UNKNOWN_ERROR, "unexpected reference");
+      } else {
+        deferred.emplace_back(node);
       }
-    }
-    while (!deferred.empty()) {
-      auto node = deferred.back();
-      deferred.pop_back();
-      std::this_thread::yield();
+    } else {
       status |= SaveInnerNode(node.get());
-      if (node.use_count() > 1) {
-        slot->cache->GiveBack(node->id, std::move(node));
-      }
+    }
+  }
+  while (!deferred.empty()) {
+    auto node = deferred.back();
+    deferred.pop_back();
+    std::this_thread::yield();
+    status |= SaveInnerNode(node.get());
+    if (node.use_count() > 1) {
+      slot->cache->GiveBack(node->id, std::move(node));
     }
   }
   return status;
@@ -1489,6 +1628,7 @@ Status TreeDBMImpl::DivideNodes(TreeLeafNode* leaf_node, const std::string& node
   auto mid = records.begin() + records.size() / 2;
   auto it = mid;
   auto& new_records = new_leaf_node->records;
+  new_records.reserve(records.end() - it);
   while (it != records.end()) {
     TreeRecord* rec = *it;
     new_records.emplace_back(rec);
@@ -1509,6 +1649,7 @@ Status TreeDBMImpl::DivideNodes(TreeLeafNode* leaf_node, const std::string& node
     }
   }
   records.erase(mid, records.end());
+  records.shrink_to_fit();
   int64_t heir_id = leaf_node->id;
   int64_t child_id = new_leaf_node->id;
   std::string new_node_key(new_leaf_node->records.front()->GetKey());
@@ -1537,6 +1678,7 @@ Status TreeDBMImpl::DivideNodes(TreeLeafNode* leaf_node, const std::string& node
     inner_node->dirty = true;
     new_node_key = std::string(link->GetKey());
     auto link_it = mid + 1;
+    new_inner_node->links.reserve(links.end() - link_it);
     while (link_it != links.end()) {
       link = *link_it;
       AddLinkToInnerNode(new_inner_node.get(), link->child, link->GetKey());
@@ -1547,6 +1689,7 @@ Status TreeDBMImpl::DivideNodes(TreeLeafNode* leaf_node, const std::string& node
       FreeTreeLink(links.back());
       links.pop_back();
     }
+    links.shrink_to_fit();
     heir_id = inner_node->id;
     child_id = new_inner_node->id;
   }
@@ -1792,6 +1935,13 @@ void TreeDBMImpl::ProcessImpl(
     TreeRecord* rec = *it;
     const std::string_view new_value = proc->ProcessFull(rec->GetKey(), rec->GetValue());
     if (new_value.data() != DBM::RecordProcessor::NOOP.data() && writable) {
+      if (update_logger_ != nullptr) {
+        if (new_value.data() == DBM::RecordProcessor::REMOVE.data()) {
+          update_logger_->WriteRemove(key);
+        } else {
+          update_logger_->WriteSet(key, new_value);
+        }
+      }
       const int32_t old_rec_size = rec->GetSerializedSize();
       const int32_t old_key_size = rec->key_size;
       const int32_t old_value_size = rec->value_size;
@@ -1812,7 +1962,8 @@ void TreeDBMImpl::ProcessImpl(
         node->page_size +=
             static_cast<int32_t>(new_rec_size) - static_cast<int32_t>(old_rec_size);
         node->dirty = true;
-        eff_data_size_.fetch_add(new_value.size() - old_value_size);
+        eff_data_size_.fetch_add(
+            static_cast<int32_t>(new_value.size()) - static_cast<int32_t>(old_value_size));
         if (static_cast<int32_t>(new_value.size()) > old_value_size) {
           if (CheckLeafNodeToDivide(node)) {
             reorg_ids_.Insert(std::make_pair(node->id, std::string(records.front()->GetKey())));
@@ -1829,6 +1980,9 @@ void TreeDBMImpl::ProcessImpl(
     if (new_value.data() != DBM::RecordProcessor::NOOP.data() &&
         new_value.data() != DBM::RecordProcessor::REMOVE.data() &&
         writable) {
+      if (update_logger_ != nullptr) {
+        update_logger_->WriteSet(key, new_value);
+      }
       TreeRecord* new_rec = CreateTreeRecord(key, new_value);
       node->records.insert(it, new_rec);
       node->page_size += new_rec->GetSerializedSize();
@@ -2346,9 +2500,14 @@ Status TreeDBM::Process(std::string_view key, RecordProcessor* proc, bool writab
 }
 
 Status TreeDBM::ProcessMulti(
-      const std::vector<std::pair<std::string_view, DBM::RecordProcessor*>>& key_proc_pairs,
-      bool writable) {
+    const std::vector<std::pair<std::string_view, RecordProcessor*>>& key_proc_pairs,
+    bool writable) {
   return impl_->ProcessMulti(key_proc_pairs, writable);
+}
+
+Status TreeDBM::ProcessFirst(RecordProcessor* proc, bool writable) {
+  assert(proc != nullptr);
+  return impl_->ProcessFirst(proc, writable);
 }
 
 Status TreeDBM::ProcessEach(RecordProcessor* proc, bool writable) {
@@ -2371,12 +2530,18 @@ Status TreeDBM::GetFilePath(std::string* path) {
   return impl_->GetFilePath(path);
 }
 
+Status TreeDBM::GetTimestamp(double* timestamp) {
+  assert(timestamp != nullptr);
+  return impl_->GetTimestamp(timestamp);
+}
+
 Status TreeDBM::Clear() {
   return impl_->Clear();
 }
 
-Status TreeDBM::RebuildAdvanced(const TuningParameters& tuning_params) {
-  return impl_->Rebuild(tuning_params);
+Status TreeDBM::RebuildAdvanced(
+    const TuningParameters& tuning_params, bool skip_broken_records, bool sync_hard) {
+  return impl_->Rebuild(tuning_params, skip_broken_records, sync_hard);
 }
 
 Status TreeDBM::ShouldBeRebuilt(bool* tobe) {
@@ -2417,16 +2582,20 @@ std::unique_ptr<DBM> TreeDBM::MakeDBM() const {
   return impl_->MakeDBM();
 }
 
-const File* TreeDBM::GetInternalFile() const {
+DBM::UpdateLogger* TreeDBM::GetUpdateLogger() const {
+  return impl_->GetUpdateLogger();
+}
+
+void TreeDBM::SetUpdateLogger(UpdateLogger* update_logger) {
+  impl_->SetUpdateLogger(update_logger);
+}
+
+File* TreeDBM::GetInternalFile() const {
   return impl_->GetInternalFile();
 }
 
 int64_t TreeDBM::GetEffectiveDataSize() {
   return impl_->GetEffectiveDataSize();
-}
-
-double TreeDBM::GetModificationTime() {
-  return impl_->GetModificationTime();
 }
 
 int32_t TreeDBM::GetDatabaseType() {
@@ -2447,6 +2616,10 @@ Status TreeDBM::SetOpaqueMetadata(const std::string& opaque) {
 
 KeyComparator TreeDBM::GetKeyComparator() const {
   return impl_->GetKeyComparator();
+}
+
+Status TreeDBM::ValidateHashBuckets() {
+  return impl_->ValidateHashBuckets();
 }
 
 Status TreeDBM::ValidateRecords(int64_t record_base, int64_t end_offset) {

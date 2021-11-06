@@ -37,8 +37,8 @@ int64_t StrToInt(std::string_view str, int64_t defval = 0);
  * @param str The decimal string, which can be trailed by a binary metric prefix.  "K", "M", "G",
  * "T", "P", and "E" are supported.  They are case-insensitive.
  * @param defval The default value to be returned on failure.
- * @return The converted integer.  If the integer overflows the domain, tkrzw::INT64MAX or
- * tkrzw::INT64_MIN is returned according to the sign.
+ * @return The converted integer.  If the integer overflows the domain, INT64MAX or INT64MIN is
+ * returned according to the sign.
  */
 int64_t StrToIntMetric(std::string_view str, int64_t defval = 0);
 
@@ -289,11 +289,23 @@ std::map<std::string, std::string> StrSplitIntoMap(
 std::string StrUpperCase(std::string_view str);
 
 /**
+ * Converts letters of a string into upper case in-place.
+ * @param str The pointer to the string to modify.
+ */
+void StrUpperCase(std::string* str);
+
+/**
  * Converts letters of a string into lower case.
  * @param str The string to convert.
  * @return The converted string.
  */
 std::string StrLowerCase(std::string_view str);
+
+/**
+ * Converts letters of a string into lower case in-place.
+ * @param str The pointer to the string to modify.
+ */
+void StrLowerCase(std::string* str);
 
 /**
  * Converts a string by replacing substrings to diffent substrings.
@@ -303,6 +315,15 @@ std::string StrLowerCase(std::string_view str);
  * @return The converted string.
  */
 std::string StrReplace(std::string_view str, std::string_view before, std::string_view after);
+
+/**
+ * Modifies a string by replacing characters to diffent characters in-place.
+ * @param str The pointer to the string to modify.
+ * @param before The characters to remove.
+ * @param after The characters to insert.  The character at the same index as the index of the
+ * before character is used.  If there's no counterpart, no character is inserted.
+ */
+void StrReplaceCharacters(std::string* str, std::string_view before, std::string_view after);
 
 /**
  * Checks whether a text contains a pattern.
@@ -369,7 +390,7 @@ int32_t StrSearchMemchr(std::string_view text, std::string_view pattern);
 int32_t StrSearchMemmem(std::string_view text, std::string_view pattern);
 
 /**
- * Searches a text for a pattern, by Knuth窶溺orris窶撤ratt algorithm.
+ * Searches a text for a pattern, by Knuth-Morris-Pratt algorithm.
  * @param text The text to search.
  * @param pattern The pattern to search for.
  * @return The index of the first matched position, or -1 if there's no matches.
@@ -497,6 +518,12 @@ std::string StrStripSpace(std::string_view str);
  * @return The converted string.
  */
 std::string StrStripLine(std::string_view str);
+
+/**
+ * Remove linefeed characters from the end of a string in-place.
+ * @param str The pointer to the string to modify.
+ */
+void StrStripLine(std::string* str);
 
 /**
  * Squeezes space characters in a string and removes spaces at both ends.

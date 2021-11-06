@@ -29,6 +29,7 @@
 #include "tkrzw_file.h"
 #include "tkrzw_lib_common.h"
 #include "tkrzw_str_util.h"
+#include "tkrzw_time_util.h"
 
 namespace tkrzw {
 
@@ -37,6 +38,9 @@ namespace tkrzw {
  */
 class DBM {
  public:
+  /** The special string_view value to represent any data. */
+  static const std::string_view ANY_DATA;
+
   /**
    * Interface of processor for a record.
    */
@@ -303,10 +307,13 @@ class DBM {
      * @param desired A string of the expected value.
      * @param actual The pointer to a string object to contain the actual value.  If it is
      * nullptr, it is ignored.
+     * @param found The pointer to a variable to contain whether there is an existing record.  If
+     * it is nullptr, it is ignored.
      */
     RecordProcessorCompareExchange(Status* status, std::string_view expected,
-                                   std::string_view desired, std::string* actual)
-        : status_(status), expected_(expected), desired_(desired), actual_(actual) {}
+                                   std::string_view desired, std::string* actual, bool* found)
+        : status_(status), expected_(expected), desired_(desired),
+          actual_(actual), found_(found) {}
 
     /**
      * Processes an existing record.
@@ -315,8 +322,13 @@ class DBM {
       if (actual_ != nullptr) {
         *actual_ = value;
       }
-      if (expected_.data() != nullptr && expected_ == value) {
-        return desired_.data() == nullptr ? REMOVE : desired_;
+      if (found_ != nullptr) {
+        *found_ = true;
+      }
+      if (expected_.data() != nullptr &&
+          (expected_.data() == ANY_DATA.data() || expected_ == value)) {
+        return desired_.data() == nullptr ? REMOVE :
+            desired_.data() == ANY_DATA.data() ? NOOP : desired_;
       }
       status_->Set(Status::INFEASIBLE_ERROR);
       return NOOP;
@@ -329,8 +341,12 @@ class DBM {
       if (actual_ != nullptr) {
         *actual_ = "";
       }
+      if (found_ != nullptr) {
+        *found_ = false;
+      }
       if (expected_.data() == nullptr) {
-        return desired_.data() == nullptr ? NOOP : desired_;
+        return desired_.data() == nullptr || desired_.data() == ANY_DATA.data() ?
+            NOOP : desired_;
       }
       status_->Set(Status::INFEASIBLE_ERROR);
       return NOOP;
@@ -345,86 +361,8 @@ class DBM {
     std::string_view desired_;
     /** Actual value to report. */
     std::string* actual_;
-  };
-
-  /**
-   * Record checker to implement DBM::CompareExchangeMulti.
-   */
-  class RecordCheckerCompareExchangeMulti final : public DBM::RecordProcessor {
-   public:
-    /**
-     * Constructor.
-     * @param noop Whether to do no operation.
-     * @param expected A string of the expected value.
-     */
-    RecordCheckerCompareExchangeMulti(bool* noop, std::string_view expected)
-        : noop_(noop), expected_(expected) {}
-
-    /**
-     * Processes an existing record.
-     */
-    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
-      if (expected_.data() == nullptr || expected_ != value) {
-        *noop_ = true;
-      }
-      return NOOP;
-    }
-
-    /**
-     * Processes an empty record space.
-     */
-    std::string_view ProcessEmpty(std::string_view key) override {
-      if (expected_.data() != nullptr) {
-        *noop_ = true;
-      }
-      return NOOP;
-    }
-
-   private:
-    /** Whether to do no operation. */
-    bool* noop_;
-    /** The expected value. */
-    std::string_view expected_;
-  };
-
-  /**
-   * Record setter to implement DBM::CompareExchangeMulti.
-   */
-  class RecordSetterCompareExchangeMulti final : public DBM::RecordProcessor {
-   public:
-    /**
-     * Constructor.
-     * @param noop True to do no operation.
-     * @param desired A string of the expected value.
-     */
-    RecordSetterCompareExchangeMulti(bool* noop, std::string_view desired)
-        : noop_(noop), desired_(desired) {}
-
-    /**
-     * Processes an existing record.
-     */
-    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
-      if (*noop_) {
-        return NOOP;
-      }
-      return desired_.data() == nullptr ? REMOVE : desired_;
-    }
-
-    /**
-     * Processes an empty record space.
-     */
-    std::string_view ProcessEmpty(std::string_view key) override {
-      if (*noop_) {
-        return NOOP;
-      }
-      return desired_.data() == nullptr ? NOOP : desired_;
-    }
-
-   private:
-    /** Whether to do no operation. */
-    bool* noop_;
-    /** The desired value. */
-    std::string_view desired_;
+    /** Checker for the existing record. */
+    bool* found_;
   };
 
   /**
@@ -489,6 +427,233 @@ class DBM {
   };
 
   /**
+   * Record checker to implement DBM::CompareExchangeMulti.
+   */
+  class RecordCheckerCompareExchangeMulti final : public DBM::RecordProcessor {
+   public:
+    /**
+     * Constructor.
+     * @param noop Whether to do no operation.
+     * @param expected A string of the expected value.
+     */
+    RecordCheckerCompareExchangeMulti(bool* noop, std::string_view expected)
+        : noop_(noop), expected_(expected) {}
+
+    /**
+     * Processes an existing record.
+     */
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      if (expected_.data() == nullptr ||
+          (expected_.data() != ANY_DATA.data() && expected_ != value)) {
+        *noop_ = true;
+      }
+      return NOOP;
+    }
+
+    /**
+     * Processes an empty record space.
+     */
+    std::string_view ProcessEmpty(std::string_view key) override {
+      if (expected_.data() != nullptr) {
+        *noop_ = true;
+      }
+      return NOOP;
+    }
+
+   private:
+    /** Whether to do no operation. */
+    bool* noop_;
+    /** The expected value. */
+    std::string_view expected_;
+  };
+
+  /**
+   * Record setter to implement DBM::CompareExchangeMulti.
+   */
+  class RecordSetterCompareExchangeMulti final : public DBM::RecordProcessor {
+   public:
+    /**
+     * Constructor.
+     * @param noop True to do no operation.
+     * @param desired A string of the expected value.
+     */
+    RecordSetterCompareExchangeMulti(bool* noop, std::string_view desired)
+        : noop_(noop), desired_(desired) {}
+
+    /**
+     * Processes an existing record.
+     */
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      if (*noop_) {
+        return NOOP;
+      }
+      return desired_.data() == nullptr ? REMOVE : desired_;
+    }
+
+    /**
+     * Processes an empty record space.
+     */
+    std::string_view ProcessEmpty(std::string_view key) override {
+      if (*noop_) {
+        return NOOP;
+      }
+      return desired_.data() == nullptr ? NOOP : desired_;
+    }
+
+   private:
+    /** Whether to do no operation. */
+    bool* noop_;
+    /** The desired value. */
+    std::string_view desired_;
+  };
+
+  /**
+   * Record checker to implement DBM::Rekey.
+   */
+  class RecordCheckerRekey final : public DBM::RecordProcessor {
+   public:
+    /**
+     * Constructor.
+     * @param status The pointer to a status object.
+     */
+    RecordCheckerRekey(Status* status) : status_(status) {}
+
+    /**
+     * Processes an existing record.
+     */
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      status_->Set(Status::DUPLICATION_ERROR);
+      return NOOP;
+    }
+
+    /**
+     * Processes an empty record space.
+     */
+    std::string_view ProcessEmpty(std::string_view key) override {
+      return NOOP;
+    }
+
+   private:
+    /** The pointer to a status object. */
+    Status* status_;
+  };
+
+  /**
+   * Record remover to implement DBM::Rekey.
+   */
+  class RecordRemoverRekey final : public DBM::RecordProcessor {
+   public:
+    /**
+     * Constructor.
+     * @param status The pointer to a status object.
+     * @param old_value The pointer to a string object to store the old value.
+     * @param copying Whether to retain the record of the old key.
+     */
+    RecordRemoverRekey(Status* status, std::string* old_value, bool copying)
+        : status_(status), old_value_(old_value), copying_(copying) {}
+
+    /**
+     * Processes an existing record.
+     */
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      if (*status_ != Status::SUCCESS) {
+        return NOOP;
+      }
+      *old_value_ = value;
+      return copying_ ? NOOP : REMOVE;
+    }
+
+    /**
+     * Processes an empty record space.
+     */
+    std::string_view ProcessEmpty(std::string_view key) override {
+      status_->Set(Status::NOT_FOUND_ERROR);
+      return NOOP;
+    }
+
+   private:
+    /** The pointer to a status object. */
+    Status* status_;
+    /** The pointer to a string object to store the old value. */
+    std::string* old_value_;
+    /** Whether to retain the record of the old key. */
+    bool copying_;
+  };
+
+  /**
+   * Record setter to implement DBM::Rekey.
+   */
+  class RecordSetterRekey final : public DBM::RecordProcessor {
+   public:
+    /**
+     * Constructor.
+     * @param status The pointer to a status object.
+     * @param new_value The pointer to a string object to store the old value.
+     */
+    RecordSetterRekey(Status* status, const std::string* new_value)
+        : status_(status), new_value_(new_value) {}
+
+    /**
+     * Processes an existing record.
+     */
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      if (*status_ != Status::SUCCESS) {
+        return NOOP;
+      }
+      return *new_value_;
+    }
+
+    /**
+     * Processes an empty record space.
+     */
+    std::string_view ProcessEmpty(std::string_view key) override {
+      if (*status_ != Status::SUCCESS) {
+        return NOOP;
+      }
+      return *new_value_;
+    }
+
+   private:
+    /** The pointer to a status object. */
+    Status* status_;
+    /** The new value to set. */
+    const std::string* new_value_;
+  };
+
+  /**
+   * Record processor to implement DBM::PopFirst.
+   */
+  class RecordProcessorPopFirst final : public RecordProcessor {
+   public:
+    /**
+     * Constructor.
+     * @param key The pointer to a string object to contain the existing value.
+     * @param value The pointer to a string object to contain the existing value.
+     */
+    explicit RecordProcessorPopFirst(std::string* key, std::string* value)
+        : key_(key), value_(value) {}
+
+    /**
+     * Processes an existing record.
+     */
+    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
+      if (key_ != nullptr) {
+        *key_ = key;
+      }
+      if (value_ != nullptr) {
+        *value_ = value;
+      }
+      return REMOVE;
+    }
+
+   private:
+    /** String to store the key. */
+    std::string* key_;
+    /** String to store the value. */
+    std::string* value_;
+  };
+
+  /**
    * Record processor to implement DBM::Export.
    */
   class RecordProcessorExport final : public RecordProcessor {
@@ -514,71 +679,40 @@ class DBM {
   };
 
   /**
-   * Record processor to implement DBM::Iterator::Get.
+   * Record processor to implement DBM::Iterator methods.
    */
-  class RecordProcessorIteratorGet final : public RecordProcessor {
+  class RecordProcessorIterator final : public RecordProcessor {
    public:
     /**
      * Constructor.
-     * @param key The pointer to a string object to contain the result key.
-     * @param value The pointer to a string object to contain the result value.
+     * @param new_value The new value returned to the database.
+     * @param cur_key The pointer to a string object to contain the current key.
+     * @param cur_value The pointer to a string object to contain the current value.
      */
-    RecordProcessorIteratorGet(std::string* key, std::string* value) : key_(key), value_(value) {}
+    RecordProcessorIterator(
+        std::string_view new_value, std::string* cur_key, std::string* cur_value)
+        : new_value_(new_value), cur_key_(cur_key), cur_value_(cur_value) {}
 
     /**
      * Processes an existing record.
      */
     std::string_view ProcessFull(std::string_view key, std::string_view value) override {
-      if (key_ != nullptr) {
-        *key_ = key;
+      if (cur_key_ != nullptr) {
+        *cur_key_ = key;
       }
-      if (value_ != nullptr) {
-        *value_ = value;
+      if (cur_value_ != nullptr) {
+        *cur_value_ = value;
       }
-      return NOOP;
+      return new_value_;
     }
 
    private:
+    /** The new value returned to the database. */
+    std::string_view new_value_;
     /** Key to report. */
-    std::string* key_;
+    std::string* cur_key_;
     /** Value to report. */
-    std::string* value_;
-  };
-
-  /**
-   * Record processor to implement DBM::Iterator::Set.
-   */
-  class RecordProcessorIteratorSet final : public RecordProcessor {
-   public:
-    /**
-     * Constructor.
-     * @param value A string of the value to set.
-     */
-    explicit RecordProcessorIteratorSet(std::string_view value) : value_(value) {}
-
-    /**
-     * Processes an existing record.
-     */
-    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
-      return value_;
-    }
-
-   private:
-    /** Value to store. */
-    std::string_view value_;
-  };
-
-  /**
-   * Record processor to implement DBM::Iterator::Remove.
-   */
-  class RecordProcessorIteratorRemove final : public RecordProcessor {
-   public:
-    /**
-     * Processes an existing record.
-     */
-    std::string_view ProcessFull(std::string_view key, std::string_view value) override {
-      return REMOVE;
-    }
+    std::string* cur_value_;
   };
 
   /**
@@ -667,7 +801,8 @@ class DBM {
      * Processes the current record with a lambda function.
      * @param rec_lambda The lambda function to process a record.  The first parameter is the key
      * of the record.  The second parameter is the value of the existing record.  The return
-     * value is a string reference to NOOP, REMOVE, or the new record value.
+     * value is a string reference to RecordProcessor::NOOP, RecordProcessor::REMOVE, or the new
+     * record value.
      * @param writable True if the processor can edit the record.
      * @return The result status.
      */
@@ -685,7 +820,7 @@ class DBM {
      * @return The result status.
      */
     virtual Status Get(std::string* key = nullptr, std::string* value = nullptr) {
-      RecordProcessorIteratorGet proc(key, value);
+      RecordProcessorIterator proc(RecordProcessor::NOOP, key, value);
       return Process(&proc, false);
     }
 
@@ -712,21 +847,50 @@ class DBM {
     /**
      * Sets the value of the current record.
      * @param value The value of the record.
+     * @param old_key The pointer to a string object to contain the old key.  If it is
+     * nullptr, it is ignored.
+     * @param old_value The pointer to a string object to contain the old value.  If it is
+     * nullptr, it is ignored.
      * @return The result status.
      */
-    virtual Status Set(std::string_view value) {
-      RecordProcessorIteratorSet proc(value);
+    virtual Status Set(std::string_view value, std::string* old_key = nullptr,
+                       std::string* old_value = nullptr) {
+      RecordProcessorIterator proc(value, old_key, old_value);
       return Process(&proc, true);
     }
 
     /**
      * Removes the current record.
+     * @param old_key The pointer to a string object to contain the old key.  If it is
+     * nullptr, it is ignored.
+     * @param old_value The pointer to a string object to contain the old value.  If it is
+     * nullptr, it is ignored.
      * @return The result status.
      * @details If possible, the iterator moves to the next record.
      */
-    virtual Status Remove() {
-      RecordProcessorIteratorRemove proc;
+    virtual Status Remove(std::string* old_key = nullptr, std::string* old_value = nullptr) {
+      RecordProcessorIterator proc(RecordProcessor::REMOVE, old_key, old_value);
       return Process(&proc, true);
+    }
+
+    /**
+     * Gets the current record and moves the iterator to the next record.
+     * @param key The pointer to a string object to contain the record key.  If it is nullptr,
+     * the key data is ignored.
+     * @param value The pointer to a string object to contain the record value.  If it is nullptr,
+     * the value data is ignored.
+     * @return The result status.
+     */
+    virtual Status Step(std::string* key = nullptr, std::string* value = nullptr) {
+      Status status = Get(key, value);
+      if (status != Status::SUCCESS) {
+        return status;
+      }
+      status = Next();
+      if (status == Status::NOT_FOUND_ERROR) {
+        status.Set(Status::SUCCESS);
+      }
+      return status;
     }
   };
 
@@ -771,6 +935,53 @@ class DBM {
   };
 
   /**
+   * Interface of update logger.
+   */
+  class UpdateLogger {
+   public:
+    /**
+     * Destructor.
+     */
+    virtual ~UpdateLogger() = default;
+
+    /**
+     * Writes a log for modifying an existing record or adding a new record.
+     * @param key The key of the record.
+     * @param value The new value of the record.
+     * @return The result status.
+     * @details This is called by the Set, Append, Increment methods etc and when the Process
+     * method returns a new record value.
+     */
+    virtual Status WriteSet(std::string_view key, std::string_view value) = 0;
+
+    /**
+     * Writes a log for removing an existing record.
+     * @param key The key of the record.
+     * @return The result status.
+     * @details This is called by the Remove method and when the Process method returns REMOVE.
+     */
+    virtual Status WriteRemove(std::string_view key) = 0;
+
+    /**
+     * Writes a log for removing all records.
+     * @return The result status.
+     * @details This is called by the Clear method.
+     */
+    virtual Status WriteClear() = 0;
+
+    /**
+     * Synchronizes the metadata and content to the file system.
+     * @param hard True to do physical synchronization with the hardware or false to do only
+     * logical synchronization with the file system.
+     * @return The result status.
+     * @details This is called by the Synchronize method.
+     */
+    virtual Status Synchronize(bool hard) {
+      return Status(Status::SUCCESS);
+    }
+  };
+
+  /**
    * Destructor.
    */
   virtual ~DBM() = default;
@@ -806,9 +1017,9 @@ class DBM {
    * Processes a record with a lambda function.
    * @param key The key of the record.
    * @param rec_lambda The lambda function to process a record.  The first parameter is the key
-   * of the record.  The second parameter is the value of the existing record, or NOOP if it the
-   * record doesn't exist.  The return value is a string reference to NOOP, REMOVE, or the new
-   * record value.
+   * of the record.  The second parameter is the value of the existing record, or
+   * RecordProcessor::NOOP if it the record doesn't exist.  The return value is a string
+   * reference to RecordProcessor::NOOP, RecordProcessor::REMOVE, or the new record value.
    * @param writable True if the processor can edit the record.
    * @return The result status.
    */
@@ -1094,16 +1305,21 @@ class DBM {
    * Compares the value of a record and exchanges if the condition meets.
    * @param key The key of the record.
    * @param expected The expected value.  If the data is nullptr, no existing record is expected.
+   * If it is ANY_DATA, an existing record with any value is expacted.
    * @param desired The desired value.  If the data is nullptr, the record is to be removed.
-   * @param actual The pointer to a string object to contain the result value.  If it is nullptr,
-   * it is ignored.
+   * If it is ANY_DATA, no update is done.
+   * @param actual The pointer to a string object to contain the actual value of the existing
+   * record.  If it is nullptr, it is ignored.
+   * @param found The pointer to a variable to contain whether there is an existing record.  If it
+   * is nullptr, it is ignored.
    * @return The result status.  If the condition doesn't meet, INFEASIBLE_ERROR is returned.
    */
   virtual Status CompareExchange(std::string_view key, std::string_view expected,
-                                 std::string_view desired, std::string* actual = nullptr) {
+                                 std::string_view desired, std::string* actual = nullptr,
+                                 bool* found = nullptr) {
     Status impl_status(Status::SUCCESS);
-    RecordProcessorCompareExchange proc(&impl_status, expected, desired, actual);
-    const Status status = Process(key, &proc, true);
+    RecordProcessorCompareExchange proc(&impl_status, expected, desired, actual, found);
+    const Status status = Process(key, &proc, desired.data() != ANY_DATA.data());
     if (status != Status::SUCCESS) {
       return status;
     }
@@ -1136,7 +1352,8 @@ class DBM {
    * @return The current value or INT64MIN on failure.
    * @details The record value is treated as a decimal integer.  Negative is also supported.
    */
-  int64_t IncrementSimple(std::string_view key, int64_t increment = 1, int64_t initial = 0) {
+  virtual int64_t IncrementSimple(
+      std::string_view key, int64_t increment = 1, int64_t initial = 0) {
     int64_t current = 0;
     return Increment(key, increment, &current, initial) == Status::SUCCESS ? current : INT64MIN;
   }
@@ -1156,8 +1373,9 @@ class DBM {
   /**
    * Processes multiple records with lambda functions.
    * @param key_lambda_pairs Pairs of the keys and their lambda functions.  The first parameter of
-   * the lambda functions is the key of the record, or NOOP if it the record doesn't exist.  The
-   * return value is a string reference to NOOP, REMOVE, or the new record value.
+   * the lambda functions is the key of the record, or RecordProcessor::NOOP if it the record
+   * doesn't exist.  The return value is a string reference to RecordProcessor::NOOP,
+   * RecordProcessor::REMOVE, or the new record value.
    * @param writable True if the processors can edit the records.
    * @return The result status.
    */
@@ -1177,8 +1395,9 @@ class DBM {
 
   /**
    * Compares the values of records and exchanges if the condition meets.
-   * @param expected The record keys and their expected values.  If the value is nullptr, no
-   * existing record is expected.
+   * @param expected The record keys and their expected values.  If the value data is nullptr, no
+   * existing record is expected.  If the value is ANY_DATA, an existing record with any value is
+   * expacted.
    * @param desired The record keys and their desired values.  If the value is nullptr, the
    * record is to be removed.
    * @return The result status.  If the condition doesn't meet, INFEASIBLE_ERROR is returned.
@@ -1209,6 +1428,110 @@ class DBM {
   }
 
   /**
+   * Changes the key of a record.
+   * @param old_key The old key of the record.
+   * @param new_key The new key of the record.
+   * @param overwrite Whether to overwrite the existing record of the new key.
+   * @param copying Whether to retain the record of the old key.
+   * @param value The pointer to a string object to contain the value of the record.  If it is
+   * nullptr, the value data is ignored.
+   * @return The result status.  If there's no matching record to the old key, NOT_FOUND_ERROR
+   * is returned.  If the overwrite flag is false and there is an existing record of the new key,
+   * DUPLICATION ERROR is returned.
+   * @details This method is done atomically by ProcessMulti.  The other threads observe that the
+   * record has either the old key or the new key.  No intermediate states are observed.
+   */
+  virtual Status Rekey(std::string_view old_key, std::string_view new_key,
+                       bool overwrite = true, bool copying = false,
+                       std::string* value = nullptr) {
+    std::vector<std::pair<std::string_view, RecordProcessor*>> key_proc_pairs;
+    key_proc_pairs.reserve(3);
+    Status proc_status(Status::SUCCESS);
+    RecordCheckerRekey checker(&proc_status);
+    if (!overwrite) {
+      key_proc_pairs.emplace_back(std::pair(new_key, &checker));
+    }
+    std::string rec_value;
+    RecordRemoverRekey remover(&proc_status, &rec_value, copying);
+    key_proc_pairs.emplace_back(std::pair(old_key, &remover));
+    RecordSetterRekey setter(&proc_status, &rec_value);
+    key_proc_pairs.emplace_back(std::pair(new_key, &setter));
+    const Status status = ProcessMulti(key_proc_pairs, true);
+    if (status != Status::SUCCESS) {
+      return status;
+    }
+    if (proc_status == Status::SUCCESS && value != nullptr) {
+      *value = std::move(rec_value);
+    }
+    return proc_status;
+  }
+
+  /**
+   * Processes the first record with a processor.
+   * @param proc The pointer to the processor object.
+   * @param writable True if the processor can edit the record.
+   * @return The result status.
+   * @details If the first record exists, the ProcessFull of the processor is called.
+   * Otherwise, this method fails and no method of the processor is called.  Whereas ordered
+   * databases have efficient implementations of this method, unordered databases have
+   * inefficient implementations.
+   */
+  virtual Status ProcessFirst(RecordProcessor* proc, bool writable) = 0;
+
+  /**
+   * Processes the first record with a lambda function.
+   * @param rec_lambda The lambda function to process a record.  The first parameter is the key
+   * of the record.  The second parameter is the value of the record.  The return value is a
+   * string reference to RecordProcessor::NOOP, RecordProcessor::REMOVE, or the new record value.
+   * @param writable True if the processor can edit the record.
+   * @return The result status.
+   */
+  virtual Status ProcessFirst(RecordLambdaType rec_lambda, bool writable) {
+    RecordProcessorLambda proc(rec_lambda);
+    return ProcessFirst(&proc, writable);
+  }
+
+  /**
+   * Gets the first record and removes it.
+   * @param key The pointer to a string object to contain the key of the first record.  If it
+   * is nullptr, it is ignored.
+   * @param value The pointer to a string object to contain the value of the first record.  If
+   * it is nullptr, it is ignored.
+   * @return The result status.
+   */
+  virtual Status PopFirst(std::string* key = nullptr, std::string* value = nullptr) {
+    RecordProcessorPopFirst proc(key, value);
+    return ProcessFirst(&proc, true);
+  }
+
+  /**
+   * Adds a record with a key of the current timestamp.
+   * @param value The value of the record.
+   * @param wtime The current wall time used to generate the key.  If it is negative, the system
+   * clock is used.
+   * @param key The pointer to a string object to contain the generated key of the record.  If it
+   * is nullptr, it is ignored.
+   * @return The result status.
+   * @details The key is generated as an 8-bite big-endian binary string of the timestamp.  If
+   * there is an existing record matching the generated key, the key is regenerated and the
+   * attempt is repeated until it succeeds.
+   */
+  virtual Status PushLast(std::string_view value, double wtime = -1, std::string* key = nullptr) {
+    for (uint64_t seq = 0; true; seq++) {
+      const uint64_t timestamp = (wtime < 0 ? GetWallTime() : wtime) * 100000000 + seq;
+      const std::string& time_key = IntToStrBigEndian(timestamp);
+      const Status status = Set(time_key, value, false);
+      if (status != Status::DUPLICATION_ERROR) {
+        if (key != nullptr) {
+          *key = time_key;
+        }
+        return status;
+      }
+    }
+    return Status(Status::UNKNOWN_ERROR);
+  }
+
+  /**
    * Processes each and every record in the database with a processor.
    * @param proc The pointer to the processor object.
    * @param writable True if the processor can edit the record.
@@ -1222,13 +1545,14 @@ class DBM {
   /**
    * Processes each and every record in the database with a lambda function.
    * @param rec_lambda The lambda function to process a record.  The first parameter is the key
-   * of the record.  The second parameter is the value of the existing record, or NOOP if it the
-   * record doesn't exist.  The return value is a string reference to NOOP, REMOVE, or the new
-   * record value.
+   * of the record.  The second parameter is the value of the existing record, or
+   * RecordProcessor::NOOP if it the record doesn't exist.  The return value is a string
+   * reference to RecordProcessor::NOOP, RecordProcessor::REMOVE, or the new record value.
    * @param writable True if the processor can edit the record.
    * @return The result status.
    * @details The lambda function is called repeatedly for each record.  It is also called once
-   * before the iteration and once after the iteration with both the key and the value being NOOP.
+   * before the iteration and once after the iteration with both the key and the value being
+   * RecordProcessor::NOOP.
    */
   virtual Status ProcessEach(RecordLambdaType rec_lambda, bool writable) {
     RecordProcessorLambda proc(rec_lambda);
@@ -1284,6 +1608,24 @@ class DBM {
   }
 
   /**
+   * Gets the timestamp in seconds of the last modified time.
+   * @param timestamp The pointer to a double object to contain the timestamp.
+   * @return The result status.
+   * @details The timestamp is updated when the database opened in the writable mode is closed
+   * or synchronized, even if no updating opertion is done.
+   */
+  virtual Status GetTimestamp(double* timestamp) = 0;
+
+  /**
+   * Gets the timestamp of the last modified time, in a simple way.
+   * @return The timestamp of the last modified time, or NaN on failure.
+   */
+  virtual double GetTimestampSimple() {
+    double timestamp = 0;
+    return GetTimestamp(&timestamp) == Status::SUCCESS ? timestamp : DOUBLENAN;
+  }
+
+  /**
    * Removes all records.
    * @return The result status.
    */
@@ -1324,15 +1666,16 @@ class DBM {
   /**
    * Copies the content of the database file to another file.
    * @param dest_path A path to the destination file.
+   * @param sync_hard True to do physical synchronization with the hardware.
    * @return The result status.
    * @details Copying is done while the content is synchronized and stable.  So, this method is
    * suitable for making a backup file while running a database service.
    */
-  virtual Status CopyFileData(const std::string& dest_path) {
+  virtual Status CopyFileData(const std::string& dest_path, bool sync_hard = false) {
     Status impl_status(Status::SUCCESS);
     FileProcessorCopyFileData proc(&impl_status, dest_path);
     if (IsWritable()) {
-      const Status status = Synchronize(false, &proc);
+      const Status status = Synchronize(sync_hard, &proc);
       if (status != Status::SUCCESS) {
         return status;
       }
@@ -1403,6 +1746,19 @@ class DBM {
    * @return The new DBM object.
    */
   virtual std::unique_ptr<DBM> MakeDBM() const = 0;
+
+  /**
+   * Gets the logger to write all update operations.
+   * @return The update logger if it has been set or nullptr if it hasn't.
+   */
+  virtual UpdateLogger* GetUpdateLogger() const = 0;
+
+  /**
+   * Sets the logger to write all update operations.
+   * @param update_logger The pointer to the update logger object.  Ownership is not taken.
+   * If it is nullptr, no logger is used.
+   */
+  virtual void SetUpdateLogger(UpdateLogger* update_logger) = 0;
 
   /**
    * Gets the type information of the actual class.
