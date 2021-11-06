@@ -18,7 +18,7 @@ Rules-Requires-Root: no
 
 Package: libtkrzw-dev
 Section: libdevel
-Architecture: any
+Architecture: linux-any
 Multi-Arch: same
 Depends:
  libtkrzw1 (= ${binary:Version}),
@@ -32,7 +32,7 @@ Description: set of implementations of DBM - development headers
 
 Package: libtkrzw1
 Section: libs
-Architecture: any
+Architecture: linux-any
 Depends:
  ${misc:Depends},
  ${shlibs:Depends},
@@ -47,7 +47,7 @@ Description: set of implementations of DBM - shared library
  This package contains the shared library.
 
 Package: tkrzw-utils
-Architecture: any
+Architecture: linux-any
 Depends:
  ${misc:Depends},
  ${shlibs:Depends},
