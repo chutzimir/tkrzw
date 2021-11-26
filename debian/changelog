@@ -1,3 +1,10 @@
+tkrzw (1.0.21-1) unstable; urgency=medium
+
+  * New upstream release 1.0.21.
+  * debian/rules: Drop workaround for -latomic, fixed upstream.
+
+ -- Boyuan Yang <byang@debian.org>  Thu, 25 Nov 2021 22:14:24 -0500
+
 tkrzw (1.0.20+dfsg1-2) unstable; urgency=high
 
   * debian/rules: Add -latomic to LDFLAGS on some architectures
