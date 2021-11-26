@@ -277,11 +277,11 @@ int main(int argc, char** argv) {
 }
 ]]></code></pre>
 
-<p>To build an application program, you'll typically run a command like this.  The compiler flag "-std=c++17" is necessary if the default C++ version of your compiler is older than C++17.  The flags "-llzma", "-llz4", "-lzstd", and "-lz" should be set only if corresponding features (<a href="https://tukaani.org/xz/">LZMA</a>, <a href="https://lz4.github.io/lz4/">LZ4</a>, <a href="https://facebook.github.io/zstd/">ZStd</a>, and <a href="https://zlib.net/">ZLib</a>) are enabled by the configure script.  If you don't use threading functions in the application code, you can omit the compiler flag "-pthread".  Even so, the linking flag "-lpthread" is necessary because the library uses threading functions.</p>
+<p>To build an application program, you'll typically run a command like this.  The compiler flag "-std=c++17" is necessary if the default C++ version of your compiler is older than C++17.  The flags "-llzma", "-llz4", "-lzstd", and "-lz" should be set only if corresponding features (<a href="https://tukaani.org/xz/">LZMA</a>, <a href="https://lz4.github.io/lz4/">LZ4</a>, <a href="https://facebook.github.io/zstd/">ZStd</a>, and <a href="https://zlib.net/">ZLib</a>) are enabled by the configure script.  If you don't use threading functions in the application code, you can omit the compiler flag "-pthread".  Even so, the linking flags "-latomic" and "-lpthread" are necessary because the library uses threading functions.</p>
 
 <pre><code class="language-shell-session"><![CDATA[$ g++ -std=c++17 -pthread -I/usr/local/include \
   -O2 -Wall helloworld.cc -o helloworld \
-  -L/usr/local/lib -ltkrzw -llzma -llz4 -lzstd -lz -lstdc++ -lpthread
+  -L/usr/local/lib -ltkrzw -llzma -llz4 -lzstd -lz -lstdc++ -latomic -lpthread -lm -lc
 ]]></code></pre>
 
 <p>The bundled command "tkrzw_build_util" is useful to know necessary CPPFLAGS (flags for the preprocessor), and LDFLAGS (flags for the linker).</p>
@@ -289,7 +289,7 @@ int main(int argc, char** argv) {
 <pre><code class="language-shell-session"><![CDATA[$ tkrzw_build_util config -i
 -I/usr/local/include
 $ tkrzw_build_util config -l
--L/usr/local/lib -ltkrzw -llzma -llz4 -lzstd -lz -lstdc++ -lrt -lpthread -lm -lc 
+-L/usr/local/lib -ltkrzw -llzma -llz4 -lzstd -lz -lstdc++ -lrt -latomic -lpthread -lm -lc
 ]]></code></pre>
 
 <p>In some environments, you can also use the "pkg-config" command to list up those flags.</p>
@@ -298,7 +298,7 @@ $ tkrzw_build_util config -l
 $ pkg-config --cflags-only-I tkrzw
 -I/usr/local/include
 $ pkg-config --libs tkrzw
--L/usr/local/lib -ltkrzw -llzma -llz4 -lzstd -lz -lstdc++ -lrt -lpthread -lm -lc
+-L/usr/local/lib -ltkrzw -llzma -llz4 -lzstd -lz -lstdc++ -lrt -latomic -lpthread -lm -lc
 ]]></code></pre>
 
 <p>To run the test suite, GoogleTest is required.  Although testing the library is not necessary for most users, you can do so just in case.</p>
@@ -311,9 +311,9 @@ $ make testrun
 
 <h3 id="installation_windows">For Windows</h3>
 
-<p>To build and install the library, you use "nmake".  Edit VCMakefile to assure the base path of Visual C++ and the base path of the system SDK are correct.</p>
+<p>To build and install the library, you use "nmake".  Edit VCMakefile to assure the base path of Visual C++ and the base path of the system SDK are correct.  The directory names are different among minor versions so checking them is important.</p>
 
-<pre><code class="language-shell-session"><![CDATA[VCPATH = C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Tools\MSVC\14.28.29910
+<pre><code class="language-shell-session"><![CDATA[VCPATH = C:\Program Files (x86)\Microsoft Visual Studio\2019\Community\VC\Tools\MSVC\14.29.30133
 SDKPATH = C:\Program Files (x86)\Windows Kits\10\Lib\10.0.19041.0
 VCINCPATH = $(VCPATH)\include
 VCLIBPATH = $(VCPATH)\lib\x64
@@ -2726,7 +2726,7 @@ int main(int argc, char** argv) {
 
 <pre><code class="language-shell-session"><![CDATA[$ gcc -std=c11 -pthread -I/usr/local/include \
   -O2 -Wall helloworld.c -o helloworld \
-  -L/usr/local/lib -ltkrzw -llzma -llz4 -lzstd -lz -lstdc++ -lpthread
+  -L/usr/local/lib -ltkrzw -llzma -llz4 -lzstd -lz -lstdc++ -latomic -lpthread
 ]]></code></pre>
 
 <p>On Windows, typically, your program is built like this:</p>
@@ -3259,7 +3259,7 @@ std::cout << dbm.GetEffectiveDataSize() << std::endl;
 
 <p>The file tree database uses B+ tree.  Records are organized in ascending order of the key.  Records at adjacent positions are chunked as a unit called "page".  The larger each page is, the better space efficiency is.  And, performance of sequential access is also better.  Meanwhile, performance of random access deteriorates if pages are too big.  The default maximum page size 8130 is suitable in most cases.</p>
 
-<p>If the machine has abundant memory, increasing the max_cached_pages parameter contributes better performance of random access.  By default, 10000 pages are cached.  The average page size is about 8K bytes so 80MB memory is used for the cache system.  Let's say, the machine has 2GB free memory.  Then, specifying 20,0000 or something is feasible.</p>
+<p>If the machine has abundant memory, increasing the max_cached_pages parameter contributes better performance of random access.  By default, 10,000 pages are cached.  The average page size is about 8K bytes so 80MB memory is used for the cache system.  Let's say, the machine has 2GB free memory.  Then, specifying 200,000 or something is feasible.</p>
 
 <p>Usually, there's no need to modify the default tuning parameters.  By default, the maximum database size is 1TB because the offset width is 4 and the alignment power is 8.  If the number of records exceeds 20 million, the num_buckets parameter should be increased for better performance.</p>
 
@@ -3550,7 +3550,7 @@ if (dbm.Get(key, &value).IsOK()) {
 
 <p>Different database classes implement key locking with different granularities.  For example, HashDBM internally has a bank of 256 locks and keys get grouped together and guarded with these locks, whereas StdHashDBM internally has a single lock for all keys in the database.  These internal differences will not affect the correctness of your application, but they may impact its performance.  See the individual section for each database type to learn more.</p>
 
-<p>Process takes a callback that Tkzrw calls with the record lock held so that you may perform the atomic operation.  For that callback you can pass eitehr an instance of a subclass of DBM::RecordProcessor or a lambda function.  A subclass of DBM::RecordProcessor overwrites ProcessFull and ProcessEmpty methods.</p>
+<p>Process takes a callback that Tkzrw calls with the record lock held so that you may perform the atomic operation.  For that callback you can pass either an instance of a subclass of DBM::RecordProcessor or a lambda function.  A subclass of DBM::RecordProcessor overwrites ProcessFull and ProcessEmpty methods.</p>
 
 <ul>
 <li>If the database has an existing record for the key passed to Process, Tkzrw calls your ProcessFull(key, value) with the key and the existing value, and you can either:<ul>
@@ -3808,7 +3808,7 @@ if (dbm.Get(key, &value).IsOK()) {
 
 <h3 id="tips_notification">Notification</h3>
 
-<p>In multi-thread programming, you sometimes want to use notificaiton features.  The SignalBroker class is useful to notify of generic updates to other threads.  The "producer" threads and the "consumer" threads share an instance of SignalBroker.  The producer threads calls its Send method after they update the database.</p>
+<p>In multi-thread programming, you sometimes want to use notification features.  The SignalBroker class is useful to notify of generic updates to other threads.  The "producer" threads and the "consumer" threads share an instance of SignalBroker.  The producer threads calls its Send method after they update the database.</p>
 
 <pre><code class="language-cpp"><![CDATA[void Produce(DBM* dbm, SignalBroker* broker) {
   dbm->PushLast("hello");
