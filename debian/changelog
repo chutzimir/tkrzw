@@ -1,3 +1,9 @@
+tkrzw (1.0.23-1) unstable; urgency=medium
+
+  * New upstream release. 
+
+ -- Boyuan Yang <byang@debian.org>  Sat, 19 Feb 2022 12:34:48 -0500
+
 tkrzw (1.0.22-1) unstable; urgency=medium
 
   * New upstream release 1.0.22
