@@ -1,3 +1,10 @@
+tkrzw (1.0.27-1.1) unstable; urgency=medium
+
+  * Non-maintainer upload.
+  * Rename libraries for 64-bit time_t transition.  Closes: #1062986
+
+ -- Benjamin Drung <bdrung@debian.org>  Thu, 29 Feb 2024 18:21:16 +0000
+
 tkrzw (1.0.27-1) unstable; urgency=medium
 
   * Upload to untable.
