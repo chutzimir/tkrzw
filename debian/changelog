@@ -1,3 +1,10 @@
+tkrzw (1.0.27-2) unstable; urgency=medium
+
+  * QA upload.
+  * Orphan the package. (See #1067518)
+
+ -- Boyuan Yang <byang@debian.org>  Fri, 22 Mar 2024 16:58:40 -0400
+
 tkrzw (1.0.27-1.1) unstable; urgency=medium
 
   * Non-maintainer upload.

@@ -1,7 +1,7 @@
 Source: tkrzw
 Section: utils
 Priority: optional
-Maintainer: Boyuan Yang <byang@debian.org>
+Maintainer: Debian QA Group <packages@qa.debian.org>
 Build-Depends: dpkg-dev (>= 1.22.5),
  debhelper-compat (= 13),
  doxygen <!nodoc>,
