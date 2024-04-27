@@ -19,8 +19,7 @@ p { text-indent: 2ex; }
 pre { margin-left: 1.5ex; padding: 0.4ex 0.6ex; border: solid 1px #dddddd; border-radius: 0.5ex;
   white-space: pre-wrap; word-wrap: break-word; line-height: 1.2; text-indent: 0; font-size: 10pt; }
 code { font-weight: bold; }
-pre[class*="language-"] { font-size: 10pt; line-height: 120%; padding: 0.5ex 0.8ex; background: #f8f8f8;
-  max-height: 70ex; }
+pre[class*="language-"] { font-size: 10pt; line-height: 120%; padding: 0.5ex 0.8ex; background: #f8f8f8; }
 li { margin-left: 0.2ex; }
 dt { margin-left: 2.0ex; }
 dd { margin-left: 5.0ex; }
@@ -91,6 +90,7 @@ function modify_title() {
       "Teramachi Kyogoku Rokkaku Zezeura Wakamiya",
       "Tonikaku Kawaii Randoseru Zettai Wasurenai",
       "Triple Kernels Reading Zero Width",
+      "Troubling Kids Ragging Zealous Workers",
       "Tibetan Kind Rangers Zipping Waffles",
       "Tetsuya Komuro Raving Zone Walker",
     ];
@@ -177,6 +177,8 @@ window.onload = function(){
 <p>Each data class has different approaches for durability.  The file database classes support the auto restore feature to recover records after the process crashes.  The file hash/tree databases support the appending update mode, which prevents data corruption of existing records.  The file skip database and all on-memory databases atomically replace the entire database with a completed temporary file, which realizes the strongest durability on a single machine.  All database classes support producing online update logs, which enables online data replication and staged backup.</p>
 
 <p>If the data structure is more complex than key-value pairs, you can treat the value as a serialized text/binary of any data structure.  You can use any serialization format.  To look up records by some properties except for the primary key, you can use secondary indices.  MemIndex and FileIndex classes are useful for the purpose.</p>
+
+<p>HashDBM and TreeDBM supoort automatic data compression and encryption with various algorithms.  If you enable one of them, the record data is stored after being encoded automatically.  Conversely, the record data in the file is loaded after being decoded automatically.  Compression allows you to store large records into smaller files.  Encryption allows you to store secret records in local files safely.</p>
 
 <p>Tkrzw adopts dependency injection for file implementations.  Bundled implementations support memory mapping I/O, normal read/write I/O, and direct block I/O.  You can inject your own implementations to support specific data storages and file systems.  Whereas such file implementations use APIs (system calls) of the underlying operating systems, the upper layer for database algorithms doesn't depend on them so that the maximum portability is achieved.  Tkrzw supports any Unix-like systems and Windows.</p>
 
@@ -2370,13 +2372,13 @@ int main(int argc, char** argv) {
 
 <p>Typically, an index means an inverted structure made from the main database.  The key of the index is composed of two factors: pattern for matching and the primary key of a record in the main database.  Let's say, you build a database for employees.  The primary key is the employee ID so the main database uses the employee ID as the key.  The value is a data structure composed of a personal name, a division ID, a job title, salary etc.  You make an index for division IDs because you want to know who are working for each division quickly without scanning the whole database for each query.  Then, each record of the index should be composed of a division ID and an employee ID.</p>
 
-<p>FileIndex is a class to handle a secondary index on file.  It is implemented with the file tree database.  MemIndex is a class to handle a secondary index on memory.  It is implemented with the on-memory tree database.  And, StdIndex is a template class to realize secondary indices by wrapping std::set&lt;std::pair&lt;x, Y&gt;&gt; composed of arbitrary data types.</p>
+<p>FileIndex is a class to handle a secondary index on file.  It is implemented with the file tree database.  MemIndex is a class to handle a secondary index on memory.  It is implemented with the on-memory tree database.  And, StdIndex is a template class to realize secondary indices by wrapping std::set&lt;std::pair&lt;X, Y&gt;&gt; composed of arbitrary data types.  In order to use FileIndex and MemIndex via the same interface, PolyIndex class is also provided.</p>
 
 <p>For the division ID index, the first element can be int64_t for the division ID and the second element can be int64_t for the employee ID.  Therefore, using StdIndex&lt;int64_t, int64_t&gt; is a good idea.  By having the primary key of the main database as the second element, each record becomes unique and you don't have to worry about duplication.  You can also set an arbitrary comparator to adjust the order of records.</p>
 
 <p>Secondary indices are not important data to be perpetuated on the storage because they can be reproduced as long as the main entity data exist.  Therefore, using some of memory indices is a practical solution to realize extreme throughput.  To use on-memory indices, you have to load all index entries from the main database every time when the process starts.</p>
 
-<p>For details of the API, see the API document of <a href="https://dbmx.net/tkrzw/api/classtkrzw_1_1FileIndex.html">FileIndex</a> and <a href="https://dbmx.net/tkrzw/api/classtkrzw_1_1MemIndex.html">MemIndex</a>.</p>
+<p>For details of the API, see the API document of <a href="https://dbmx.net/tkrzw/api/classtkrzw_1_1FileIndex.html">FileIndex</a>, <a href="https://dbmx.net/tkrzw/api/classtkrzw_1_1MemIndex.html">MemIndex</a>, and <a href="https://dbmx.net/tkrzw/api/classtkrzw_1_1PolyIndex.html">PolyIndex</a>.</p>
 
 <h3 id="index_example">Example Code</h3>
 
@@ -2721,6 +2723,8 @@ int main(int argc, char** argv) {
 <p>You can create the database object and open a database by calling the tkrzw_dbm_open function.  It returns the pointer to a TkrzwDBM object.  Most methods of PolyDBM and ShardDBM in C++ have their counterparts in the C interface.  For methods of the database object, there are counterpart functions whose names begin with "tkrzw_dbm_" and they receive the pointer to a TkrzwDBM object as the first parameter.  An iterator object is created by calling the tkrzw_dbm_make_iterator function.  For methods of the iterator object, there are counterpart functions whose name begins with "tkrzw_dbm_iter_" and they receive the pointer to a TkrzwDBMIter object as the first parameter.</p>
 
 <p>The generic file functions are also useful to handle flat files.  They are wrapper of PolyFile class in C++.  You can use files in the memory mapping I/O mode, the normal I/O mode, and the direct I/O mode with the same interface.  Their names begin with "tkrzw_file_" and they receive the pointer to a TkrzwFile object as the first parameter.</p>
+
+<p>The secondary index is also available.  They are wrapper of PolyIndex class in C++, which wraps both FileIndex and MemIndex.  The function names begin with "tkrzw_index_" and they receive the pointer of a TkrzwIndex object as the first parameter.</p>
 
 <p>The status of the last called database operation or file operation is stored as a thread-local variable.  You can get it with "tkrzw_get_last_status" function.  Exceptions thrown in the internal C++ code are caught implicitly.  Actually, whereas Tkrzw's code doesn't throw exceptions by itself, std::bad_alloc can be thrown by failure of the "new" operator and the "malloc" function.  In such error cases, zero, false, null, and failure values are returned and the status is set to TKRZW_STATUS_SYSTEM_ERROR.</p>
 
@@ -4715,7 +4719,7 @@ $ tkrzw_dbm_perf sequence --iter 1000000 --threads 10 --random_key --dbm shard -
 
 <h3 id="tips_index_performance2">Performance of Secondary Indices</h3>
 
-<p>If you use secondary indices, choosing suitable classes is important.  FileIndex is relatively slow but the data is perpetuated in a file.  MemIndex is fast and memory efficient.  StdIndex is a template class.  Time efficiency and space efficiency differ by the types of the key and the value.  Let's say, 10 threads set 1 million records in total.  The key and the value of each record are numeric values.  We compare int64_t (from 0 to 999999) and decimal std::string (from "0" to "999999").  In addition, we check MemIndexStr which is a specialized version for memory efficiency of string-to-string use cases.</p>
+<p>If you use secondary indices, choosing suitable classes is important.  FileIndex is relatively slow but the data is perpetuated in a file.  MemIndex is fast and memory efficient.  StdIndex is a template class.  Time efficiency and space efficiency differ by the types of the key and the value.  Let's say, 10 threads set 1 million records in total.  The key and the value of each record are numeric values.  We compare int64_t (from 0 to 999999) and decimal std::string (from "0" to "999999").  In addition, we check StdIndexStr which is a specialized version for memory efficiency of string-to-string use cases.</p>
 
 <table>
 <tr>
