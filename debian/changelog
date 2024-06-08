@@ -1,3 +1,10 @@
+tkrzw (1.0.31-1) unstable; urgency=medium
+
+  * QA upload.
+  * New upstream release.
+
+ -- Boyuan Yang <byang@debian.org>  Sat, 08 Jun 2024 09:31:38 -0400
+
 tkrzw (1.0.29-1) unstable; urgency=medium
 
   * QA upload.
